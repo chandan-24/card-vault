@@ -389,30 +389,32 @@
     const section = h('section', { class: 'screen' }, listBar(), h('div', { class: 'pad' },
       h('p', { class: 'muted small center list-hint' }, `${n} card${n > 1 ? 's' : ''} · swipe ↑ to stack · ↓ to spread · tap to open`), stack));
 
-    // Swipe up: the first card reaches the top and stays in front; each card below then tucks in
-    // behind it, in order, peeking out above it a little narrower — like a deck of cards.
+    // Swipe up: the first card reaches the top first, then each card below slides up and lands on top of
+    // the pile, in order, so the last card ends up on top. Cards underneath peek out above it, a little narrower.
     const PEEK = 9, DEPTH = 3;
     let cardH = 0, pileTop = 0, raf = 0, atBottom = false, userScroll = false;
-    const stickAt = i => pileTop - Math.min(i, DEPTH) * PEEK;
-    items.forEach((it, i) => { it.style.zIndex = String(n - i); });
     function layout() {
       const w = stack.clientWidth; if (!w) return;
       cardH = w / 1.586;
       pileTop = section.querySelector('.bar').offsetHeight + 10 + DEPTH * PEEK;
-      items.forEach((it, i) => { it.style.top = `${stickAt(i)}px`; });
-      spacer.style.height = `${Math.max(0, window.innerHeight - stickAt(n - 1) - cardH - 16)}px`;
+      items.forEach(it => { it.style.top = `${pileTop}px`; });
+      spacer.style.height = `${Math.max(0, window.innerHeight - pileTop - cardH - 16)}px`;
       paint();
     }
     function paint() {
-      items.forEach((it, i) => {
-        if (!i) return;
-        const top = it.getBoundingClientRect().top;
-        // 0 = still in the list, 1 = fully tucked behind the pile
-        const p = Math.min(1, Math.max(0, 1 - (top - stickAt(i)) / cardH));
-        const t = it.firstChild;
-        t.style.transform = p ? `scale(${1 - Math.min(i, DEPTH) * 0.045 * p})` : '';
-        t.style.opacity = i > DEPTH && p ? String(Math.max(0, 1 - p * 1.5)) : '';
-      });
+      const tops = items.map(it => it.getBoundingClientRect().top);
+      // how far each card has slid onto the pile: 0 = not yet, 1 = fully on it
+      const prog = tops.map(t => Math.min(1, Math.max(0, 1 - (t - pileTop) / cardH)));
+      let above = 0;
+      for (let i = n - 1; i >= 0; i--) {
+        const stuck = tops[i] <= pileTop + 0.5;
+        const d = stuck ? Math.min(above, DEPTH + 1) : 0;
+        const t = items[i].firstChild;
+        t.style.transform = d ? `translateY(${-Math.min(d, DEPTH) * PEEK}px) scale(${1 - Math.min(d, DEPTH) * 0.045})` : '';
+        t.style.opacity = d > DEPTH ? String(Math.max(0, DEPTH + 1 - d)) : '';
+        items[i].classList.toggle('covered', i < n - 1 && tops[i + 1] - tops[i] < cardH * 0.7);
+        above += prog[i];
+      }
     }
     const maxScroll = () => document.documentElement.scrollHeight - window.innerHeight;
     function detach() {
