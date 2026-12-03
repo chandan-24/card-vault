@@ -171,7 +171,7 @@
   function bar(title, left, right) {
     return h('header', { class: 'bar' }, h('div', { class: 'bar-side' }, left), h('h1', {}, title), h('div', { class: 'bar-side right' }, right));
   }
-  function backBtn(to) { return h('button', { class: 'ghost', onclick: () => go(to) }, '‹ Back'); }
+  function backBtn(to) { return h('button', { class: 'ghost', onclick: () => goBack(to) }, '‹ Back'); }
   function field(label, input) { return h('label', { class: 'field' }, h('span', {}, label), input); }
   function toast(msg) {
     $toast.textContent = msg; $toast.classList.add('show');
@@ -191,9 +191,23 @@
   }
 
   // ---- Navigation & locking ----
-  function go(view, current) { state.view = view; if (current !== undefined) state.current = current; render(); }
+  // Phone back button: deeper screens and an open card push a history entry; back pops one level.
+  const listApi = { openId: null, setOpen: null };
+  let pushedOpen = false;
+  function go(view, current) {
+    if (state.key && view !== 'list' && view !== state.view && state.view !== 'edit') history.pushState({ cv: view }, '');
+    state.view = view; if (current !== undefined) state.current = current; render();
+  }
+  function goBack(to) { if (history.state?.cv) history.back(); else go(to); }
+  window.addEventListener('popstate', () => {
+    if (!state.key) return;
+    if (state.view === 'edit') { state.view = state.cards.some(x => x.id === state.current) ? 'detail' : 'list'; render(); return; }
+    if (state.view !== 'list') { state.view = 'list'; render(); return; }
+    if (listApi.openId) { pushedOpen = false; listApi.setOpen(null); }
+  });
   function lock(msg) {
     if (state.dekRaw) state.dekRaw.fill(0);
+    pushedOpen = false; listApi.openId = null; state.openId = null;
     state.key = null; state.dekRaw = null; state.cards = []; state.current = null; state.view = 'list';
     clearTimeout(idleTimer); render(); if (msg) toast(msg);
   }
@@ -296,13 +310,23 @@
     }
   }
 
+  // Network logo: uses logos/<network>.svg from your own site if you add one, else the styled name.
+  const missingLogo = new Set();
+  function netMark(net) {
+    const key = net.toLowerCase();
+    const text = () => h('span', { class: `tile-net mark-${key}` }, net === 'Card' ? '' : net);
+    if (net === 'Card' || missingLogo.has(key)) return text();
+    const img = h('img', { class: `net-logo logo-${key}`, src: `logos/${key}.svg`, alt: net, draggable: 'false' });
+    img.addEventListener('error', () => { missingLogo.add(key); img.replaceWith(text()); }, { once: true });
+    return img;
+  }
   function cardTile(c, opts = {}) {
     const d = digits(c.number), net = cardNet(c);
     const front = h('div', { class: 'face front' },
       h('div', { class: 'tile-top' },
         h('span', { class: 'tile-id' }, h('span', { class: 'tile-name' }, c.nickname || c.bank || ''),
           h('span', { class: 'tile-last4' }, d ? `•• ${d.slice(-4)}` : '')),
-        h('span', { class: `tile-net mark-${net.toLowerCase()}` }, net === 'Card' ? '' : net)),
+        netMark(net)),
       h('div', { class: 'emv' }),
       h('div', { class: 'tile-num' }, d ? maskNum(d) : '•••• •••• •••• ••••'),
       h('div', { class: 'tile-bottom' },
@@ -338,17 +362,53 @@
     let openId = state.cards.some(c => c.id === state.openId) ? state.openId : null;
     const items = state.cards.map(c => {
       const d = digits(c.number);
-      const tile = cardTile(c, { flip: true, onclick: (e, t) => { if (openId !== c.id) setOpen(c.id); else t.classList.toggle('flipped'); } });
+      const tile = cardTile(c, { flip: true, onclick: (e, t) => {
+        if (Date.now() - lastSwipe < 400) return;            // ignore the click that ends a swipe
+        if (openId !== c.id) setOpen(c.id); else t.classList.toggle('flipped');
+      } });
       const quick = h('div', { class: 'vquick' }, h('div', { class: 'vquick-in' },
         h('div', { class: 'quick-actions' },
           h('button', { onclick: () => copy(d, 'Card number') }, 'Copy number'),
           c.expiry ? h('button', { onclick: () => copy(c.expiry, 'Expiry') }, 'Expiry') : null,
           c.cvv ? h('button', { onclick: () => copy(c.cvv, 'CVV') }, 'CVV') : null,
           h('button', { class: 'go', onclick: () => go('detail', c.id), 'aria-label': 'Details' }, '›'))));
-      return h('div', { class: 'vitem', 'data-id': c.id }, tile, quick);
+      const item = h('div', { class: 'vitem', 'data-id': c.id }, tile, quick);
+      addSwipe(item, tile);
+      return item;
     });
+    // Swipe on the open card: down = put back in stack, sideways = flip.
+    let lastSwipe = 0;
+    function addSwipe(item, tile) {
+      let sx = 0, sy = 0, axis = null, active = false;
+      tile.addEventListener('pointerdown', e => {
+        if (!item.classList.contains('open')) return;
+        active = true; axis = null; sx = e.clientX; sy = e.clientY;
+        tile.setPointerCapture?.(e.pointerId);
+      });
+      tile.addEventListener('pointermove', e => {
+        if (!active) return;
+        const dx = e.clientX - sx, dy = e.clientY - sy;
+        if (!axis && Math.hypot(dx, dy) > 8) axis = Math.abs(dy) > Math.abs(dx) ? 'y' : 'x';
+        tile.classList.add('dragging');
+        if (axis === 'y') tile.style.transform = `translateY(${dy > 0 ? dy * 0.7 : dy * 0.15}px) scale(${1 - Math.min(Math.max(dy, 0), 200) / 2000})`;
+        else if (axis === 'x') tile.style.transform = `translateX(${dx * 0.25}px) rotate(${dx * 0.02}deg)`;
+      });
+      const end = e => {
+        if (!active) return;
+        active = false; tile.classList.remove('dragging'); tile.style.transform = '';
+        const dx = e.clientX - sx, dy = e.clientY - sy;
+        if (axis) lastSwipe = Date.now();
+        if (axis === 'y' && dy > 60) collapse();
+        else if (axis === 'x' && Math.abs(dx) > 50) tile.classList.toggle('flipped');
+      };
+      tile.addEventListener('pointerup', end);
+      tile.addEventListener('pointercancel', end);
+    }
+    function collapse() { if (pushedOpen) history.back(); else setOpen(null); }
     function setOpen(id) {
-      openId = id; state.openId = id;
+      if (id && !pushedOpen) { history.pushState({ cv: 'open' }, ''); pushedOpen = true; }
+      if (!id) pushedOpen = false;
+      openId = id; state.openId = id; listApi.openId = id;
       items.forEach(it => {
         const on = it.dataset.id === id;
         it.classList.toggle('open', on);
@@ -357,13 +417,14 @@
       const it = items.find(x => x.dataset.id === id);
       if (it) setTimeout(() => it.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 380);
     }
+    listApi.setOpen = setOpen;
     const stack = h('div', { class: 'vstack' + (state.cards.length === 1 ? ' single' : '') }, items);
-    if (openId) setOpen(openId);
-    const collapse = h('button', { class: 'link', onclick: () => setOpen(null) }, 'Collapse all');
+    if (openId) { openId = null; setOpen(state.openId); } else listApi.openId = null;
+    const collapseBtn = h('button', { class: 'link', onclick: collapse }, 'Collapse');
     return h('section', { class: 'screen' }, listBar(),
       h('div', { class: 'pad' },
         h('div', { class: 'list-head' },
-          h('span', { class: 'muted small' }, `${state.cards.length} card${state.cards.length > 1 ? 's' : ''} · tap to open, tap again to flip`), collapse),
+          h('span', { class: 'muted small' }, `${state.cards.length} card${state.cards.length > 1 ? 's' : ''} · tap to open · swipe ↓ to close · ↔ to flip`), collapseBtn),
         stack));
   }
 

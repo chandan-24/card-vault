@@ -182,3 +182,18 @@ textarea { resize: vertical; }
   .face::after { display: none; }
   .tile-inner, .vitem, .vquick { transition: none; }
 }
+/* last-4 under the name only on cards whose number is hidden by the stack */
+.tile-last4 { display: none; }
+.vstack .vitem:not(.open):not(:last-child) .tile-last4 { display: block; }
+.vstack .vitem:has(+ .vitem.open) .tile-last4 { display: none; } /* card just above an open one is fully visible */
+
+/* swipe gestures on the open card */
+html, body { overscroll-behavior-y: contain; }
+.vitem.open .tile { touch-action: none; }
+.vitem .tile.dragging { transition: none; }
+
+/* network logos (optional files in /logos) */
+.net-logo { height: 8cqw; max-width: 28cqw; object-fit: contain; object-position: right center; display: block;
+  filter: drop-shadow(0 1px 2px rgba(0,0,0,.3)); pointer-events: none; }
+.logo-amex { height: 11cqw; }
+.logo-mastercard { height: 10cqw; }
