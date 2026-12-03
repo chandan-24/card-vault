@@ -218,7 +218,7 @@
     if (state.dekRaw) state.dekRaw.fill(0);
     if (state.reloadOnLock) { state.key = null; state.dekRaw = null; state.cards = []; location.reload(); return; }
     killFocus(); pushedFocus = false; editDirty = false;
-    state.key = null; state.dekRaw = null; state.cards = []; state.current = null; state.view = 'list';
+    state.key = null; state.dekRaw = null; state.cards = []; state.current = null; state.view = 'list'; state.walletY = 0;
     clearTimeout(idleTimer); render(); if (msg) toast(msg);
   }
   function bumpIdle() {
@@ -388,12 +388,12 @@
     const stack = h('div', { class: 'vstack' }, items, spacer);
     const n = state.cards.length;
     const section = h('section', { class: 'screen' }, listBar(), h('div', { class: 'pad' },
-      h('p', { class: 'muted small center list-hint' }, `${n} card${n > 1 ? 's' : ''} · swipe ↑ to stack · ↓ to spread · tap to open · v13`), stack));
+      h('p', { class: 'muted small center list-hint' }, `${n} card${n > 1 ? 's' : ''} · swipe ↑ to stack · ↓ to spread · tap to open · v14`), stack));
 
     // Swipe up: the first card reaches the top first, then each card below slides up and lands on top of
     // the pile, in order, so the last card ends up on top. Cards underneath peek out above it, a little narrower.
     const PEEK = 9, DEPTH = 3;
-    let cardH = 0, pileTop = 0, raf = 0, atBottom = false, userScroll = false;
+    let cardH = 0, pileTop = 0, raf = 0, atBottom = false, userScroll = false, ready = false;
     function layout() {
       const w = stack.clientWidth; if (!w) return;
       cardH = w / 1.586;
@@ -424,6 +424,7 @@
     }
     function onScroll() {
       if (!stack.isConnected) return detach();
+      if (ready) state.walletY = window.scrollY;   // remember where the wallet was, so coming back keeps it stacked/spread
       cancelAnimationFrame(raf); raf = requestAnimationFrame(paint);
     }
     function onTouch() { userScroll = true; }
@@ -437,7 +438,7 @@
     window.addEventListener('scrollend', onEnd);
     window.addEventListener('resize', layout);
     window.addEventListener('touchstart', onTouch, { passive: true });
-    requestAnimationFrame(() => { layout(); window.scrollTo(0, 0); paint(); });  // open spread out
+    requestAnimationFrame(() => { layout(); window.scrollTo(0, Math.min(state.walletY || 0, maxScroll())); paint(); setTimeout(() => { ready = true; }, 50); });  // spread on unlock, else where you left it
     return section;
   }
 
@@ -791,6 +792,7 @@
     $app.replaceChildren(h('div', { class: 'pad' }, h('p', { class: 'err' }, 'Card Vault needs HTTPS to use encryption. Open it from an https:// address.')));
     return;
   }
+  if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
   if ('serviceWorker' in navigator) {
     // When a new version takes over, reload so it is used straight away (right away if locked, else at the next lock).
     const hadSW = !!navigator.serviceWorker.controller;
