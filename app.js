@@ -1,0 +1,471 @@
+'use strict';
+(() => {
+  // ---- Settings ----
+  const STORE_KEY = 'cardvault.v1';
+  const ITER = 600000;              // PBKDF2-SHA256 iterations
+  const IDLE_LOCK_MS = 2 * 60 * 1000;
+  const HIDDEN_LOCK_MS = 30 * 1000;
+  const CLIP_CLEAR_MS = 30 * 1000;
+  const MIN_PASS = 10;
+
+  const te = new TextEncoder();
+  const td = new TextDecoder();
+  const $app = document.getElementById('app');
+  const $toast = document.getElementById('toast');
+
+  // key = AES-GCM data key (DEK); dekRaw = its bytes, kept only while unlocked so it can be re-wrapped
+  const state = { key: null, dekRaw: null, cards: [], view: 'list', current: null, pending: null };
+  let idleTimer = null, hiddenAt = 0, clipTimer = null, toastTimer = null, failures = 0, installPrompt = null;
+
+  // ---- Encoding helpers ----
+  function toB64(buf) {
+    const a = new Uint8Array(buf); let s = '';
+    for (let i = 0; i < a.length; i++) s += String.fromCharCode(a[i]);
+    return btoa(s);
+  }
+  function fromB64(s) {
+    const bin = atob(s); const a = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
+    return a;
+  }
+
+  // ---- Crypto ----
+  // Layout: a random 256-bit data key (DEK) encrypts the cards. The DEK is stored twice, wrapped by
+  //  (a) a key derived from the passphrase (PBKDF2-SHA256), and optionally
+  //  (b) a key from a fingerprint-protected passkey (WebAuthn PRF extension).
+  const rnd = n => crypto.getRandomValues(new Uint8Array(n));
+  const aesKey = (raw, usages = ['encrypt', 'decrypt']) => crypto.subtle.importKey('raw', raw, 'AES-GCM', false, usages);
+  async function passKek(pass, salt, iter) {
+    const base = await crypto.subtle.importKey('raw', te.encode(pass), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: iter, hash: 'SHA-256' },
+      base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  }
+  async function seal(key, bytes) {
+    const iv = rnd(12);
+    return { iv: toB64(iv), ct: toB64(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, bytes)) };
+  }
+  async function unseal(key, box) {
+    return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(box.iv) }, key, fromB64(box.ct)));
+  }
+  function loadBlob() {
+    try { const raw = localStorage.getItem(STORE_KEY); return raw ? JSON.parse(raw) : null; } catch { return null; }
+  }
+  function saveBlob(b) { localStorage.setItem(STORE_KEY, JSON.stringify(b)); }
+  function validBlob(b) {
+    return !!b && b.v === 2 && b.pass && typeof b.pass.salt === 'string' && Number.isInteger(b.pass.iter) &&
+      b.pass.iter >= 100000 && typeof b.pass.iv === 'string' && typeof b.data?.ct === 'string';
+  }
+  async function makePassWrap(pass, dekRaw) {
+    const salt = rnd(16);
+    return { salt: toB64(salt), iter: ITER, ...(await seal(await passKek(pass, salt, ITER), dekRaw)) };
+  }
+  async function createVault(pass) {
+    const dekRaw = rnd(32);
+    const blob = { v: 2, app: 'card-vault', cipher: 'AES-256-GCM', kdf: 'PBKDF2-SHA256',
+      pass: await makePassWrap(pass, dekRaw), bio: null, data: null };
+    state.dekRaw = dekRaw; state.key = await aesKey(dekRaw); state.cards = [];
+    blob.data = await seal(state.key, te.encode(JSON.stringify({ cards: [] })));
+    saveBlob(blob);
+  }
+  async function persist() {
+    const blob = loadBlob();
+    blob.data = await seal(state.key, te.encode(JSON.stringify({ cards: state.cards })));
+    saveBlob(blob);
+  }
+  async function openWithDek(blob, dekRaw) {
+    const key = await aesKey(dekRaw);
+    const data = JSON.parse(td.decode(await unseal(key, blob.data)));
+    return { key, dekRaw, cards: Array.isArray(data.cards) ? data.cards : [] };
+  }
+  async function openWithPass(blob, pass) {
+    const kek = await passKek(pass, fromB64(blob.pass.salt), blob.pass.iter);
+    let dekRaw;
+    try { dekRaw = await unseal(kek, blob.pass); } catch { throw new Error('Wrong passphrase'); }
+    return openWithDek(blob, dekRaw);
+  }
+  function applyUnlock(r) { Object.assign(state, { key: r.key, dekRaw: r.dekRaw, cards: r.cards }); failures = 0; }
+
+  // ---- Fingerprint (passkey + WebAuthn PRF) ----
+  const bioAvailable = async () =>
+    !!window.PublicKeyCredential && !!PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable &&
+    await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable().catch(() => false);
+  async function prfKey(credId, prfSalt) {
+    const cred = await navigator.credentials.get({ publicKey: {
+      challenge: rnd(32), allowCredentials: [{ type: 'public-key', id: credId }],
+      userVerification: 'required', timeout: 60000,
+      extensions: { prf: { eval: { first: prfSalt } } } } });
+    const out = cred.getClientExtensionResults()?.prf?.results?.first;
+    if (!out) throw new Error('This phone/browser does not support fingerprint encryption (WebAuthn PRF).');
+    return aesKey(new Uint8Array(out));
+  }
+  async function enableBio() {
+    const created = await navigator.credentials.create({ publicKey: {
+      rp: { name: 'Card Vault' }, challenge: rnd(32),
+      user: { id: rnd(16), name: 'card-vault', displayName: 'Card Vault' },
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+      authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required', residentKey: 'preferred' },
+      timeout: 60000, extensions: { prf: {} } } });
+    if (created.getClientExtensionResults()?.prf?.enabled === false)
+      throw new Error('This phone/browser does not support fingerprint encryption (WebAuthn PRF).');
+    const credId = new Uint8Array(created.rawId), prfSalt = rnd(32);
+    const kek = await prfKey(credId, prfSalt);       // second prompt: fetch the PRF secret
+    const blob = loadBlob();
+    blob.bio = { credId: toB64(credId), prfSalt: toB64(prfSalt), ...(await seal(kek, state.dekRaw)) };
+    saveBlob(blob);
+  }
+  async function openWithBio(blob) {
+    const kek = await prfKey(fromB64(blob.bio.credId), fromB64(blob.bio.prfSalt));
+    let dekRaw;
+    try { dekRaw = await unseal(kek, blob.bio); } catch { throw new Error('Fingerprint key did not match — use passphrase'); }
+    return openWithDek(blob, dekRaw);
+  }
+
+  // ---- Card helpers ----
+  const digits = s => String(s || '').replace(/\D/g, '');
+  function network(d) {
+    const p4 = +d.slice(0, 4);
+    if (/^4/.test(d)) return 'Visa';
+    if (/^5[1-5]/.test(d) || (p4 >= 2221 && p4 <= 2720)) return 'Mastercard';
+    if (/^3[47]/.test(d)) return 'Amex';
+    if (/^(60|65|81|82|508|353|356)/.test(d)) return 'RuPay';
+    if (/^(36|38|30[0-5])/.test(d)) return 'Diners';
+    return 'Card';
+  }
+  function fmtNum(d) {
+    if (/^3[47]/.test(d)) return [d.slice(0, 4), d.slice(4, 10), d.slice(10)].filter(Boolean).join(' ');
+    return d.replace(/(.{4})/g, '$1 ').trim();
+  }
+  function maskNum(d) {
+    return fmtNum(d).replace(/\d(?=.*\d{4}$)/g, '•');
+  }
+  function luhn(d) {
+    let s = 0, alt = false;
+    for (let i = d.length - 1; i >= 0; i--) {
+      let n = +d[i]; if (alt) { n *= 2; if (n > 9) n -= 9; } s += n; alt = !alt;
+    }
+    return s % 10 === 0;
+  }
+  function isExpired(exp) {
+    const m = /^(\d{2})\/(\d{2})$/.exec(exp || ''); if (!m) return false;
+    const end = new Date(2000 + +m[2], +m[1], 1); // first day of month after expiry
+    return Date.now() >= end.getTime();
+  }
+  const uid = () => (crypto.randomUUID ? crypto.randomUUID() : toB64(crypto.getRandomValues(new Uint8Array(12))));
+
+  // ---- DOM helper ----
+  function h(tag, props, ...kids) {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(props || {})) {
+      if (v == null || v === false) continue;
+      if (k === 'class') e.className = v;
+      else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+      else if (k === 'value') e.value = v;
+      else e.setAttribute(k, v === true ? '' : v);
+    }
+    for (const c of kids.flat()) {
+      if (c == null || c === false) continue;
+      e.append(c instanceof Node ? c : document.createTextNode(String(c)));
+    }
+    return e;
+  }
+  function bar(title, left, right) {
+    return h('header', { class: 'bar' }, h('div', { class: 'bar-side' }, left), h('h1', {}, title), h('div', { class: 'bar-side right' }, right));
+  }
+  function backBtn(to) { return h('button', { class: 'ghost', onclick: () => go(to) }, '‹ Back'); }
+  function field(label, input) { return h('label', { class: 'field' }, h('span', {}, label), input); }
+  function toast(msg) {
+    $toast.textContent = msg; $toast.classList.add('show');
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => $toast.classList.remove('show'), 2600);
+  }
+
+  // ---- Clipboard ----
+  async function copy(text, label) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(`${label} copied · clipboard clears in 30s`);
+      clearTimeout(clipTimer);
+      clipTimer = setTimeout(() => navigator.clipboard.writeText('').catch(() => {}), CLIP_CLEAR_MS);
+    } catch {
+      toast('Copy failed — tap "Show" and long-press to select');
+    }
+  }
+
+  // ---- Navigation & locking ----
+  function go(view, current) { state.view = view; if (current !== undefined) state.current = current; render(); }
+  function lock(msg) {
+    if (state.dekRaw) state.dekRaw.fill(0);
+    state.key = null; state.dekRaw = null; state.cards = []; state.current = null; state.view = 'list';
+    clearTimeout(idleTimer); render(); if (msg) toast(msg);
+  }
+  function bumpIdle() {
+    clearTimeout(idleTimer);
+    if (state.key) idleTimer = setTimeout(() => lock('Locked after inactivity'), IDLE_LOCK_MS);
+  }
+  document.addEventListener('pointerdown', bumpIdle, true);
+  document.addEventListener('keydown', bumpIdle, true);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { hiddenAt = Date.now(); if (state.key) render(); /* re-mask revealed values */ }
+    else if (state.key && Date.now() - hiddenAt > HIDDEN_LOCK_MS) lock('Locked while in background');
+  });
+
+  function render() {
+    const blob = loadBlob();
+    let node;
+    if (state.view === 'restore' && state.pending) node = viewRestore();
+    else if (!blob) node = viewSetup();
+    else if (!state.key) node = viewLock();
+    else node = ({ list: viewList, detail: viewDetail, edit: viewEdit, settings: viewSettings })[state.view]?.() || viewList();
+    $app.replaceChildren(node);
+    window.scrollTo(0, 0);
+    bumpIdle();
+  }
+
+  // ---- Views ----
+  function viewSetup() {
+    const p1 = h('input', { type: 'password', autocomplete: 'new-password', placeholder: `At least ${MIN_PASS} characters` });
+    const p2 = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'Repeat passphrase' });
+    const err = h('p', { class: 'err' });
+    const btn = h('button', { class: 'primary', type: 'submit' }, 'Create vault');
+    const form = h('form', { class: 'stack', onsubmit: async e => {
+      e.preventDefault(); err.textContent = '';
+      if (p1.value.length < MIN_PASS) { err.textContent = `Use at least ${MIN_PASS} characters.`; return; }
+      if (p1.value !== p2.value) { err.textContent = 'Passphrases do not match.'; return; }
+      btn.disabled = true; btn.textContent = 'Creating…';
+      try {
+        await createVault(p1.value); navigator.storage?.persist?.();
+        go('settings'); toast('Vault created — turn on fingerprint unlock below');
+      } catch (x) { err.textContent = 'Could not create vault: ' + x.message; btn.disabled = false; btn.textContent = 'Create vault'; }
+    } }, field('Master passphrase', p1), field('Repeat', p2), err, btn);
+    return h('section', { class: 'screen' }, bar('Card Vault'),
+      h('div', { class: 'pad stack' },
+        h('p', { class: 'muted' }, 'Cards are encrypted on this phone with your passphrase (AES-256-GCM). Nothing is sent anywhere.'),
+        h('p', { class: 'warn' }, 'There is no recovery. If you forget the passphrase, the data cannot be opened.'),
+        form, restoreButton()));
+  }
+
+  let autoBioTried = false;
+  function viewLock() {
+    const blob = loadBlob();
+    const p = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Master passphrase' });
+    const err = h('p', { class: 'err' });
+    const btn = h('button', { class: blob.bio ? '' : 'primary', type: 'submit' }, 'Unlock with passphrase');
+    const bioUnlock = async () => {
+      err.textContent = '';
+      try { applyUnlock(await openWithBio(loadBlob())); go('list'); }
+      catch (x) { if (x.name !== 'NotAllowedError') err.textContent = x.message; }
+    };
+    const bioBtn = blob.bio ? h('button', { class: 'primary', type: 'button', onclick: bioUnlock }, '☝ Unlock with fingerprint') : null;
+    const form = h('form', { class: 'stack', onsubmit: async e => {
+      e.preventDefault(); err.textContent = ''; btn.disabled = true; btn.textContent = 'Unlocking…';
+      try {
+        applyUnlock(await openWithPass(loadBlob(), p.value)); go('list');
+      } catch (x) {
+        failures++;
+        const wait = Math.min(30, failures * 2);
+        err.textContent = `${x.message}. Try again in ${wait}s.`;
+        p.value = '';
+        setTimeout(() => { btn.disabled = false; btn.textContent = 'Unlock with passphrase'; }, wait * 1000);
+      }
+    } }, field('Passphrase', p), btn);
+    if (bioBtn && !autoBioTried && !document.hidden) { autoBioTried = true; setTimeout(bioUnlock, 300); }
+    else if (!bioBtn) setTimeout(() => p.focus(), 50);
+    return h('section', { class: 'screen' }, bar('Card Vault'),
+      h('div', { class: 'pad stack' }, h('div', { class: 'lock-icon' }, '🔒'), bioBtn, err,
+        bioBtn ? h('p', { class: 'muted center' }, 'or') : null, form, restoreButton()));
+  }
+
+  function cardTile(c, onclick) {
+    const d = digits(c.number);
+    const net = network(d);
+    return h(onclick ? 'button' : 'div', { class: `tile net-${net.toLowerCase()}`, onclick },
+      h('div', { class: 'tile-top' }, h('span', { class: 'tile-name' }, c.nickname || c.bank || net), h('span', { class: 'tile-net' }, net)),
+      h('div', { class: 'tile-num' }, maskNum(d)),
+      h('div', { class: 'tile-bottom' }, h('span', {}, c.name || ''),
+        h('span', {}, c.expiry || '', isExpired(c.expiry) ? h('em', { class: 'expired' }, ' expired') : null)));
+  }
+
+  function viewList() {
+    const list = state.cards.length
+      ? h('div', { class: 'stack' }, state.cards.map(c => cardTile(c, () => go('detail', c.id))))
+      : h('div', { class: 'empty' }, h('p', {}, 'No cards yet.'), h('p', { class: 'muted' }, 'Tap “+ Add” to save your first card.'));
+    return h('section', { class: 'screen' },
+      bar('Cards',
+        h('button', { class: 'ghost', onclick: () => lock() }, 'Lock'),
+        [h('button', { class: 'ghost', onclick: () => go('settings') }, '⚙'),
+         h('button', { class: 'ghost strong', onclick: () => go('edit', null) }, '+ Add')]),
+      h('div', { class: 'pad' }, list));
+  }
+
+  function row(label, value, opts = {}) {
+    if (!value) return null;
+    const shown = h('span', { class: 'row-val' + (opts.mono ? ' mono' : '') }, opts.secret ? opts.masked : value);
+    let revealed = false;
+    const reveal = opts.secret ? h('button', { class: 'chip', onclick: () => {
+      revealed = !revealed; shown.textContent = revealed ? value : opts.masked; reveal.textContent = revealed ? 'Hide' : 'Show';
+    } }, 'Show') : null;
+    return h('div', { class: 'row' },
+      h('div', { class: 'row-main' }, h('span', { class: 'row-label' }, label), shown),
+      h('div', { class: 'row-actions' }, reveal,
+        opts.copy !== false ? h('button', { class: 'chip', onclick: () => copy(opts.copyValue || value, label) }, 'Copy') : null));
+  }
+
+  function viewDetail() {
+    const c = state.cards.find(x => x.id === state.current);
+    if (!c) return viewList();
+    const d = digits(c.number);
+    return h('section', { class: 'screen' },
+      bar(c.nickname || 'Card', backBtn('list'), h('button', { class: 'ghost strong', onclick: () => go('edit', c.id) }, 'Edit')),
+      h('div', { class: 'pad stack' },
+        cardTile(c),
+        h('div', { class: 'rows' },
+          row('Card number', fmtNum(d), { secret: true, masked: maskNum(d), mono: true, copyValue: d }),
+          row('Name on card', c.name),
+          row('Expiry', c.expiry, { mono: true }),
+          row('CVV', c.cvv, { secret: true, masked: '•'.repeat(c.cvv?.length || 3), mono: true }),
+          row('Bank', c.bank, { copy: false }),
+          row('Notes', c.notes, { copy: false })),
+        h('button', { class: 'danger', onclick: async () => {
+          if (!confirm(`Delete “${c.nickname || 'this card'}”? This cannot be undone.`)) return;
+          state.cards = state.cards.filter(x => x.id !== c.id); await persist(); go('list'); toast('Card deleted');
+        } }, 'Delete card')));
+  }
+
+  function viewEdit() {
+    const existing = state.cards.find(x => x.id === state.current) || null;
+    const c = existing || {};
+    const off = { autocomplete: 'off', autocorrect: 'off', autocapitalize: 'off', spellcheck: 'false' };
+    const nick = h('input', { ...off, value: c.nickname || '', placeholder: 'e.g. HDFC Millennia' });
+    const bank = h('input', { ...off, value: c.bank || '', placeholder: 'Issuing bank' });
+    const num = h('input', { ...off, inputmode: 'numeric', value: c.number ? fmtNum(digits(c.number)) : '', placeholder: '1234 5678 9012 3456',
+      oninput: () => { const d = digits(num.value).slice(0, 19); num.value = fmtNum(d); } });
+    const name = h('input', { ...off, autocapitalize: 'characters', value: c.name || '', placeholder: 'As printed on card' });
+    const exp = h('input', { ...off, inputmode: 'numeric', value: c.expiry || '', placeholder: 'MM/YY', maxlength: '5',
+      oninput: e => { let d = digits(exp.value).slice(0, 4); if (d.length > 2 || (d.length === 2 && e.inputType !== 'deleteContentBackward')) d = d.slice(0, 2) + '/' + d.slice(2); exp.value = d; } });
+    const cvv = h('input', { ...off, type: 'password', inputmode: 'numeric', value: c.cvv || '', placeholder: 'Optional', maxlength: '4' });
+    const notes = h('textarea', { ...off, rows: '3', placeholder: 'Optional (no PINs please)' }, c.notes || '');
+    const err = h('p', { class: 'err' });
+
+    const form = h('form', { class: 'stack', onsubmit: async e => {
+      e.preventDefault(); err.textContent = '';
+      const d = digits(num.value);
+      if (d.length < 12 || d.length > 19) { err.textContent = 'Card number should be 12–19 digits.'; return; }
+      if (exp.value && !/^(0[1-9]|1[0-2])\/\d{2}$/.test(exp.value)) { err.textContent = 'Expiry should be MM/YY.'; return; }
+      if (cvv.value && !/^\d{3,4}$/.test(cvv.value)) { err.textContent = 'CVV should be 3 or 4 digits.'; return; }
+      if (!luhn(d) && !confirm('This card number fails the checksum — it may have a typo. Save anyway?')) return;
+      const card = { id: existing?.id || uid(), nickname: nick.value.trim(), bank: bank.value.trim(), number: d,
+        name: name.value.trim(), expiry: exp.value, cvv: cvv.value, notes: notes.value.trim(), updated: new Date().toISOString() };
+      if (existing) state.cards = state.cards.map(x => x.id === card.id ? card : x);
+      else state.cards.push(card);
+      await persist(); go('detail', card.id); toast('Saved (encrypted)');
+    } },
+      field('Nickname', nick), field('Card number', num), field('Name on card', name),
+      h('div', { class: 'two' }, field('Expiry', exp), field('CVV', cvv)),
+      field('Bank', bank), field('Notes', notes), err,
+      h('button', { class: 'primary', type: 'submit' }, existing ? 'Save changes' : 'Save card'));
+    return h('section', { class: 'screen' },
+      bar(existing ? 'Edit card' : 'Add card', backBtn(existing ? 'detail' : 'list'), null),
+      h('div', { class: 'pad' }, form));
+  }
+
+  function viewSettings() {
+    const cur = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Current passphrase' });
+    const n1 = h('input', { type: 'password', autocomplete: 'new-password', placeholder: `New (≥ ${MIN_PASS} chars)` });
+    const n2 = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'Repeat new' });
+    const err = h('p', { class: 'err' });
+    const btn = h('button', { class: 'primary', type: 'submit' }, 'Change passphrase');
+    const form = h('form', { class: 'stack', onsubmit: async e => {
+      e.preventDefault(); err.textContent = '';
+      if (n1.value.length < MIN_PASS) { err.textContent = `Use at least ${MIN_PASS} characters.`; return; }
+      if (n1.value !== n2.value) { err.textContent = 'New passphrases do not match.'; return; }
+      btn.disabled = true; btn.textContent = 'Working…';
+      try {
+        await openWithPass(loadBlob(), cur.value);
+        const blob = loadBlob(); blob.pass = await makePassWrap(n1.value, state.dekRaw); saveBlob(blob);
+        cur.value = n1.value = n2.value = ''; toast('Passphrase changed — export a fresh backup');
+      } catch (x) { err.textContent = x.message; }
+      btn.disabled = false; btn.textContent = 'Change passphrase';
+    } }, cur, n1, n2, err, btn);
+
+    const hasBio = !!loadBlob().bio;
+    const bioErr = h('p', { class: 'err' });
+    const bioBox = h('div', { class: 'stack' },
+      h('p', { class: 'muted' }, hasBio
+        ? 'Fingerprint unlock is ON. Your passphrase still works as a fallback.'
+        : 'Uses a passkey on this phone; your fingerprint releases the key that decrypts the vault. You will be asked to confirm twice.'),
+      hasBio
+        ? h('button', { class: 'danger', onclick: () => { const b = loadBlob(); b.bio = null; saveBlob(b); render(); toast('Fingerprint unlock turned off'); } }, 'Turn off fingerprint unlock')
+        : h('button', { class: 'primary', onclick: async e => {
+            bioErr.textContent = ''; e.target.disabled = true;
+            try {
+              if (!(await bioAvailable())) throw new Error('No fingerprint / screen lock available in this browser.');
+              await enableBio(); render(); toast('Fingerprint unlock is on');
+            } catch (x) { bioErr.textContent = x.name === 'NotAllowedError' ? 'Cancelled.' : x.message; e.target.disabled = false; }
+          } }, '☝ Turn on fingerprint unlock'),
+      bioErr);
+
+    return h('section', { class: 'screen' },
+      bar('Settings', backBtn('list'), null),
+      h('div', { class: 'pad stack' },
+        installPrompt ? h('button', { class: 'primary', onclick: async () => { installPrompt.prompt(); installPrompt = null; render(); } }, 'Install app') : null,
+        h('h2', {}, 'Fingerprint'), bioBox,
+        h('h2', {}, 'Backup'),
+        h('p', { class: 'muted' }, 'Clearing site data or uninstalling deletes the vault. Keep an encrypted backup somewhere safe (Drive, email to yourself). It still needs your passphrase to open.'),
+        h('button', { onclick: exportBackup }, 'Export encrypted backup'),
+        restoreButton(),
+        h('h2', {}, 'Passphrase'), form,
+        h('h2', {}, 'Security'),
+        h('p', { class: 'muted' }, 'Locks after 2 minutes idle or 30 seconds in the background. Copied values are cleared from the clipboard after 30 seconds when the app is open.'),
+        h('button', { class: 'danger', onclick: () => {
+          if (prompt('Type DELETE to erase all cards from this phone.') !== 'DELETE') return;
+          localStorage.removeItem(STORE_KEY); lock('Vault erased');
+        } }, 'Erase vault')));
+  }
+
+  // ---- Backup / restore ----
+  function exportBackup() {
+    const raw = localStorage.getItem(STORE_KEY); if (!raw) return;
+    const url = URL.createObjectURL(new Blob([raw], { type: 'application/json' }));
+    const a = h('a', { href: url, download: `card-vault-backup-${new Date().toISOString().slice(0, 10)}.json` });
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    toast('Encrypted backup downloaded');
+  }
+  function restoreButton() {
+    const input = h('input', { type: 'file', accept: '.json,application/json', class: 'hidden', onchange: async () => {
+      const f = input.files[0]; if (!f) return;
+      try {
+        const b = JSON.parse(await f.text());
+        if (!validBlob(b)) throw new Error();
+        state.pending = b; go('restore');
+      } catch { toast('That file is not a Card Vault backup'); }
+    } });
+    return h('div', {}, input, h('button', { class: 'link', onclick: () => input.click() }, 'Restore from backup file'));
+  }
+  function viewRestore() {
+    const p = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Passphrase of the backup' });
+    const err = h('p', { class: 'err' });
+    const btn = h('button', { class: 'primary', type: 'submit' }, 'Restore');
+    const form = h('form', { class: 'stack', onsubmit: async e => {
+      e.preventDefault(); err.textContent = ''; btn.disabled = true; btn.textContent = 'Checking…';
+      try {
+        const r = await openWithPass(state.pending, p.value);
+        if (loadBlob() && !confirm('This replaces the cards currently on this phone. Continue?')) { btn.disabled = false; btn.textContent = 'Restore'; return; }
+        saveBlob({ ...state.pending, bio: null }); // passkeys don't travel with backups; re-enable fingerprint after restore
+        applyUnlock(r); state.pending = null;
+        go('list'); toast(`Restored ${r.cards.length} card(s)`);
+      } catch (x) { err.textContent = x.message; btn.disabled = false; btn.textContent = 'Restore'; }
+    } }, field('Backup passphrase', p), err, btn);
+    return h('section', { class: 'screen' },
+      bar('Restore backup', h('button', { class: 'ghost', onclick: () => { state.pending = null; go('list'); } }, 'Cancel'), null),
+      h('div', { class: 'pad stack' }, h('p', { class: 'muted' }, 'The backup is only written to this phone after the passphrase checks out.'), form));
+  }
+
+  // ---- Boot ----
+  window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installPrompt = e; if (state.view === 'settings') render(); });
+  if (!window.isSecureContext || !crypto.subtle) {
+    $app.replaceChildren(h('div', { class: 'pad' }, h('p', { class: 'err' }, 'Card Vault needs HTTPS to use encryption. Open it from an https:// address.')));
+    return;
+  }
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+  render();
+})();
