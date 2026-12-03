@@ -183,8 +183,8 @@ html, body { overscroll-behavior-y: none; }
 .vstack { position: relative; }
 .vitem { position: sticky; }
 .vitem + .vitem { margin-top: 14px; }
-.vitem .tile { transition: transform .2s ease; }
-.vitem:active .tile { transform: scale(.985); }
+.vitem .tile { transform-origin: 50% 0; will-change: transform; }
+.vitem:active .face { filter: brightness(.92); }
 .vitem .face { box-shadow: 0 -8px 20px -8px rgba(0,0,0,.7), 0 18px 36px -12px rgba(0,0,0,.75),
   inset 0 1px 0 rgba(255,255,255,.18), inset 0 0 0 1px rgba(255,255,255,.06); }
 .tile-last4 { display: none; }

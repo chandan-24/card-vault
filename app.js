@@ -387,22 +387,32 @@
     const stack = h('div', { class: 'vstack' }, items, spacer);
     const n = state.cards.length;
     const section = h('section', { class: 'screen' }, listBar(), h('div', { class: 'pad' },
-      h('p', { class: 'muted small center list-hint' }, `${n} card${n > 1 ? 's' : ''} · swipe ↓ to spread · ↑ to stack · tap to open`), stack));
+      h('p', { class: 'muted small center list-hint' }, `${n} card${n > 1 ? 's' : ''} · swipe ↑ to stack · ↓ to spread · tap to open`), stack));
 
-    // Each card sticks just below the strip of the card above it, so scrolling up piles them on top of each other.
-    let strip = 0, cardH = 0, raf = 0, atBottom = true, userScroll = false;
+    // Swipe up: the first card reaches the top and stays in front; each card below then tucks in
+    // behind it, in order, peeking out above it a little narrower — like a deck of cards.
+    const PEEK = 9, DEPTH = 3;
+    let cardH = 0, pileTop = 0, raf = 0, atBottom = false, userScroll = false;
+    const stickAt = i => pileTop - Math.min(i, DEPTH) * PEEK;
+    items.forEach((it, i) => { it.style.zIndex = String(n - i); });
     function layout() {
       const w = stack.clientWidth; if (!w) return;
-      cardH = w / 1.586; strip = Math.round(w * 0.2);
-      const top = section.querySelector('.bar').offsetHeight + 10;
-      items.forEach((it, i) => { it.style.top = `${top + i * strip}px`; });
-      const pile = top + (n - 1) * strip + cardH;
-      spacer.style.height = `${Math.max(0, window.innerHeight - pile - 16)}px`;
-      markCovered();
+      cardH = w / 1.586;
+      pileTop = section.querySelector('.bar').offsetHeight + 10 + DEPTH * PEEK;
+      items.forEach((it, i) => { it.style.top = `${stickAt(i)}px`; });
+      spacer.style.height = `${Math.max(0, window.innerHeight - stickAt(n - 1) - cardH - 16)}px`;
+      paint();
     }
-    function markCovered() {
-      const rects = items.map(it => it.getBoundingClientRect().top);
-      items.forEach((it, i) => it.classList.toggle('covered', i < n - 1 && rects[i + 1] - rects[i] < cardH * 0.7));
+    function paint() {
+      items.forEach((it, i) => {
+        if (!i) return;
+        const top = it.getBoundingClientRect().top;
+        // 0 = still in the list, 1 = fully tucked behind the pile
+        const p = Math.min(1, Math.max(0, 1 - (top - stickAt(i)) / cardH));
+        const t = it.firstChild;
+        t.style.transform = p ? `scale(${1 - Math.min(i, DEPTH) * 0.045 * p})` : '';
+        t.style.opacity = i > DEPTH && p ? String(Math.max(0, 1 - p * 1.5)) : '';
+      });
     }
     const maxScroll = () => document.documentElement.scrollHeight - window.innerHeight;
     function detach() {
@@ -411,7 +421,7 @@
     }
     function onScroll() {
       if (!stack.isConnected) return detach();
-      cancelAnimationFrame(raf); raf = requestAnimationFrame(markCovered);
+      cancelAnimationFrame(raf); raf = requestAnimationFrame(paint);
     }
     function onTouch() { userScroll = true; }
     function onEnd() {     // small tick when the last card settles onto the pile
@@ -424,7 +434,7 @@
     window.addEventListener('scrollend', onEnd);
     window.addEventListener('resize', layout);
     window.addEventListener('touchstart', onTouch, { passive: true });
-    requestAnimationFrame(() => { layout(); window.scrollTo(0, maxScroll()); atBottom = true; markCovered(); });  // open stacked
+    requestAnimationFrame(() => { layout(); window.scrollTo(0, 0); paint(); });  // open spread out
     return section;
   }
 
