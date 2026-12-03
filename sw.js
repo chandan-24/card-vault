@@ -1,5 +1,5 @@
 // Offline cache for the app shell.
-const CACHE = 'cardvault-v6';
+const CACHE = 'cardvault-v8';
 const ASSETS = ['./', './index.html', './app.js', './styles.css', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {

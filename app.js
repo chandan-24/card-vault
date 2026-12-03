@@ -320,11 +320,24 @@
     img.addEventListener('error', () => { missingLogo.add(key); img.replaceWith(text()); }, { once: true });
     return img;
   }
+  // Title shown everywhere: "<bank> <card name>", e.g. "HDFC Millennia".
+  // "Bank"/"Ltd" are dropped from the bank, and the bank isn't repeated if the card name already includes it.
+  function cardTitle(c) {
+    const nm = (c.nickname || '').trim();
+    const bank = (c.bank || '').trim().replace(/\s+(bank|ltd\.?|limited)$/i, '').trim();
+    if (!bank) return nm;
+    if (!nm) return c.bank.trim();
+    const low = nm.toLowerCase(), bl = bank.toLowerCase();
+    const ALIASES = { 'american express': ['amex'], 'state bank of india': ['sbi'], 'bank of baroda': ['bob'],
+      'punjab national': ['pnb'], 'kotak mahindra': ['kotak'], 'au small finance': ['au'] };
+    const keys = [bl.split(/\s+/)[0], ...(ALIASES[bl] || [])];
+    return keys.some(k => new RegExp(`\\b${k}\\b`).test(low)) ? nm : `${bank} ${nm}`;
+  }
   function cardTile(c, opts = {}) {
     const d = digits(c.number), net = cardNet(c);
     const front = h('div', { class: 'face front' },
       h('div', { class: 'tile-top' },
-        h('span', { class: 'tile-id' }, h('span', { class: 'tile-name' }, c.nickname || c.bank || ''),
+        h('span', { class: 'tile-id' }, h('span', { class: 'tile-name' }, cardTitle(c)),
           h('span', { class: 'tile-last4' }, d ? `•• ${d.slice(-4)}` : '')),
         netMark(net)),
       h('div', { class: 'emv' }),
@@ -337,11 +350,11 @@
       h('div', { class: 'stripe' }),
       h('div', { class: 'sig' }, h('div', { class: 'sig-strip' }),
         h('div', { class: 'cvv-box' }, h('small', {}, net === 'Amex' ? 'CID' : 'CVV'), h('b', {}, c.cvv || '—'))),
-      h('div', { class: 'back-foot' }, h('span', {}, c.bank || c.nickname || ''), h('span', {}, 'Tap to flip'))) : null;
+      h('div', { class: 'back-foot' }, h('span', {}, cardTitle(c)), h('span', {}, 'Tap to flip'))) : null;
     [front, back].forEach(f => f && applyLook(f, c));
     const interactive = opts.flip || opts.onclick;
     const tile = h('div', { class: 'tile' + (opts.flip ? ' flippable' : ''), role: interactive ? 'button' : null,
-      tabindex: interactive ? '0' : null, 'aria-label': interactive ? `${c.nickname || net} card` : null },
+      tabindex: interactive ? '0' : null, 'aria-label': interactive ? `${cardTitle(c) || net} card` : null },
       h('div', { class: 'tile-inner' }, front, back));
     if (interactive) tile.addEventListener('click', e => {
       if (opts.onclick) opts.onclick(e, tile); else tile.classList.toggle('flipped');
@@ -409,6 +422,7 @@
       if (id && !pushedOpen) { history.pushState({ cv: 'open' }, ''); pushedOpen = true; }
       if (!id) pushedOpen = false;
       openId = id; state.openId = id; listApi.openId = id;
+      items[0]?.parentNode?.classList.toggle('has-open', !!id);
       items.forEach(it => {
         const on = it.dataset.id === id;
         it.classList.toggle('open', on);
@@ -478,7 +492,7 @@
     if (!c) return viewList();
     const d = digits(c.number);
     return h('section', { class: 'screen' },
-      bar(c.nickname || 'Card', backBtn('list'), h('button', { class: 'ghost strong', onclick: () => go('edit', c.id) }, 'Edit')),
+      bar(cardTitle(c) || 'Card', backBtn('list'), h('button', { class: 'ghost strong', onclick: () => go('edit', c.id) }, 'Edit')),
       h('div', { class: 'pad stack' },
         cardTile(c, { flip: true }),
         h('p', { class: 'muted center small' }, 'Tap the card to see the back'),
@@ -491,7 +505,7 @@
           row('Bank', c.bank, { copy: false }),
           row('Notes', c.notes, { copy: false })),
         h('button', { class: 'danger', onclick: async () => {
-          if (!confirm(`Delete “${c.nickname || 'this card'}”? This cannot be undone.`)) return;
+          if (!confirm(`Delete “${cardTitle(c) || 'this card'}”? This cannot be undone.`)) return;
           state.cards = state.cards.filter(x => x.id !== c.id); await persist(); go('list'); toast('Card deleted');
         } }, 'Delete card')));
   }
@@ -500,8 +514,8 @@
     const existing = state.cards.find(x => x.id === state.current) || null;
     const c = existing || {};
     const off = { autocomplete: 'off', autocorrect: 'off', autocapitalize: 'off', spellcheck: 'false' };
-    const nick = h('input', { ...off, value: c.nickname || '', placeholder: 'e.g. HDFC Millennia' });
-    const bank = h('input', { ...off, value: c.bank || '', placeholder: 'Issuing bank' });
+    const nick = h('input', { ...off, autocapitalize: 'words', value: c.nickname || '', placeholder: 'e.g. Millennia, Coral, Amazon Pay' });
+    const bank = h('input', { ...off, autocapitalize: 'words', value: c.bank || '', placeholder: 'e.g. HDFC, ICICI, SBI' });
     // cc-* autocomplete hints make Chrome (Android) / Safari (iOS) offer "Scan card" above the keyboard
     const num = h('input', { ...off, autocomplete: 'cc-number', name: 'cardnumber', inputmode: 'numeric', value: c.number ? fmtNum(digits(c.number)) : '', placeholder: '1234 5678 9012 3456',
       oninput: () => { const d = digits(num.value).slice(0, 19); num.value = fmtNum(d); } });
@@ -553,7 +567,7 @@
       h('button', { type: 'button', class: `swatch theme-${k}` + (k === theme ? ' on' : ''), 'data-k': k, 'aria-label': label, title: label,
         onclick: () => pickTheme(k) }, k === 'auto' ? 'A' : k === 'custom' ? '🎨' : '')));
     const refresh = () => {
-      const tmp = { nickname: nick.value, number: num.value, name: name.value, expiry: exp.value, theme, colors: customColors(), net: netSel.value };
+      const tmp = { nickname: nick.value, bank: bank.value, number: num.value, name: name.value, expiry: exp.value, theme, colors: customColors(), net: netSel.value };
       preview.replaceChildren(cardTile(tmp));
       const d = digits(num.value);
       detected.textContent = d.length >= 2 ? `Detected: ${network(d)}` : '';
@@ -581,12 +595,12 @@
       else state.cards.push(card);
       await persist(); go('detail', card.id); toast('Saved (encrypted)');
     } },
-      preview, scanHint, field('Nickname', nick), field('Card number', num), field('Name on card', name),
+      preview, scanHint, h('div', { class: 'two' }, field('Bank', bank), field('Card name', nick)), field('Card number', num), field('Name on card', name),
       h('div', { class: 'two' }, field('Expiry', exp), field('CVV', cvv)),
       field('ATM / card PIN', pin),
       h('label', { class: 'field' }, h('span', {}, 'Network ', detected), netSel),
       h('div', { class: 'field' }, h('span', {}, 'Card look'), swatches, customBox),
-      field('Bank', bank), field('Notes', notes), err,
+      field('Notes', notes), err,
       h('button', { class: 'primary', type: 'submit' }, existing ? 'Save changes' : 'Save card'));
     refresh();
     return h('section', { class: 'screen' },
