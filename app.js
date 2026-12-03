@@ -14,7 +14,7 @@
   const $toast = document.getElementById('toast');
 
   // key = AES-GCM data key (DEK); dekRaw = its bytes, kept only while unlocked so it can be re-wrapped
-  const state = { key: null, dekRaw: null, cards: [], activeIdx: 0, view: 'list', current: null, pending: null };
+  const state = { key: null, dekRaw: null, cards: [], openId: null, view: 'list', current: null, pending: null };
   let idleTimer = null, hiddenAt = 0, clipTimer = null, toastTimer = null, failures = 0, installPrompt = null;
 
   // ---- Encoding helpers ----
@@ -300,7 +300,8 @@
     const d = digits(c.number), net = cardNet(c);
     const front = h('div', { class: 'face front' },
       h('div', { class: 'tile-top' },
-        h('span', { class: 'tile-name' }, c.nickname || c.bank || ''),
+        h('span', { class: 'tile-id' }, h('span', { class: 'tile-name' }, c.nickname || c.bank || ''),
+          h('span', { class: 'tile-last4' }, d ? `•• ${d.slice(-4)}` : '')),
         h('span', { class: `tile-net mark-${net.toLowerCase()}` }, net === 'Card' ? '' : net)),
       h('div', { class: 'emv' }),
       h('div', { class: 'tile-num' }, d ? maskNum(d) : '•••• •••• •••• ••••'),
@@ -334,49 +335,36 @@
   function viewList() {
     if (!state.cards.length) return h('section', { class: 'screen' }, listBar(),
       h('div', { class: 'pad empty' }, h('p', {}, 'No cards yet.'), h('p', { class: 'muted' }, 'Tap “+ Add” to save your first card.')));
-    let active = Math.min(state.activeIdx || 0, state.cards.length - 1);
-    const slides = state.cards.map((c, i) => h('div', { class: 'slide' }, cardTile(c, { flip: true,
-      onclick: (e, tile) => { if (i !== active) center(i, true); else tile.classList.toggle('flipped'); } })));
-    const track = h('div', { class: 'carousel' }, slides);
-    const dots = h('div', { class: 'dots' }, state.cards.map(() => h('span')));
-    const panel = h('div', { class: 'quick' });
-    function center(i, smooth) {
-      const s = slides[i];
-      track.scrollTo({ left: s.offsetLeft - (track.clientWidth - s.offsetWidth) / 2, behavior: smooth ? 'smooth' : 'auto' });
-    }
-    function setActive(i) {
-      active = i; state.activeIdx = i;
-      slides.forEach((s, j) => {
-        s.classList.toggle('active', j === i); s.classList.toggle('before', j < i); s.classList.toggle('after', j > i);
-        if (j !== i) s.firstChild.classList.remove('flipped');
-      });
-      dots.childNodes.forEach((dEl, j) => dEl.classList.toggle('on', j === i));
-      const c = state.cards[i], d = digits(c.number);
-      panel.replaceChildren(
-        h('div', { class: 'quick-head' },
-          h('div', {}, h('b', {}, c.nickname || c.bank || cardNet(c)), h('div', { class: 'muted' }, `${cardNet(c)} •••• ${d.slice(-4)}`)),
-          h('button', { class: 'ghost strong', onclick: () => go('detail', c.id) }, 'Details ›')),
+    let openId = state.cards.some(c => c.id === state.openId) ? state.openId : null;
+    const items = state.cards.map(c => {
+      const d = digits(c.number);
+      const tile = cardTile(c, { flip: true, onclick: (e, t) => { if (openId !== c.id) setOpen(c.id); else t.classList.toggle('flipped'); } });
+      const quick = h('div', { class: 'vquick' }, h('div', { class: 'vquick-in' },
         h('div', { class: 'quick-actions' },
           h('button', { onclick: () => copy(d, 'Card number') }, 'Copy number'),
           c.expiry ? h('button', { onclick: () => copy(c.expiry, 'Expiry') }, 'Expiry') : null,
-          c.cvv ? h('button', { onclick: () => copy(c.cvv, 'CVV') }, 'CVV') : null));
-    }
-    let raf = 0;
-    track.addEventListener('scroll', () => {
-      cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(() => {
-        const mid = track.scrollLeft + track.clientWidth / 2;
-        let best = 0, bd = Infinity;
-        slides.forEach((s, j) => { const dd = Math.abs(s.offsetLeft + s.offsetWidth / 2 - mid); if (dd < bd) { bd = dd; best = j; } });
-        if (best !== active) setActive(best);
+          c.cvv ? h('button', { onclick: () => copy(c.cvv, 'CVV') }, 'CVV') : null,
+          h('button', { class: 'go', onclick: () => go('detail', c.id), 'aria-label': 'Details' }, '›'))));
+      return h('div', { class: 'vitem', 'data-id': c.id }, tile, quick);
+    });
+    function setOpen(id) {
+      openId = id; state.openId = id;
+      items.forEach(it => {
+        const on = it.dataset.id === id;
+        it.classList.toggle('open', on);
+        if (!on) it.firstChild.classList.remove('flipped');
       });
-    }, { passive: true });
-    setActive(active);
-    requestAnimationFrame(() => center(active, false));
+      const it = items.find(x => x.dataset.id === id);
+      if (it) setTimeout(() => it.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 380);
+    }
+    const stack = h('div', { class: 'vstack' + (state.cards.length === 1 ? ' single' : '') }, items);
+    if (openId) setOpen(openId);
+    const collapse = h('button', { class: 'link', onclick: () => setOpen(null) }, 'Collapse all');
     return h('section', { class: 'screen' }, listBar(),
-      h('div', { class: 'wallet' }, track, dots,
-        h('p', { class: 'muted center small' }, state.cards.length > 1 ? 'Swipe for more · tap card to flip' : 'Tap card to flip'),
-        h('div', { class: 'pad' }, panel)));
+      h('div', { class: 'pad' },
+        h('div', { class: 'list-head' },
+          h('span', { class: 'muted small' }, `${state.cards.length} card${state.cards.length > 1 ? 's' : ''} · tap to open, tap again to flip`), collapse),
+        stack));
   }
 
   // Pick colours from a photo of the card. The photo is only read here and never stored.
