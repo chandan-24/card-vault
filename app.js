@@ -216,6 +216,7 @@
   });
   function lock(msg) {
     if (state.dekRaw) state.dekRaw.fill(0);
+    if (state.reloadOnLock) { state.key = null; state.dekRaw = null; state.cards = []; location.reload(); return; }
     killFocus(); pushedFocus = false; editDirty = false;
     state.key = null; state.dekRaw = null; state.cards = []; state.current = null; state.view = 'list';
     clearTimeout(idleTimer); render(); if (msg) toast(msg);
@@ -387,7 +388,7 @@
     const stack = h('div', { class: 'vstack' }, items, spacer);
     const n = state.cards.length;
     const section = h('section', { class: 'screen' }, listBar(), h('div', { class: 'pad' },
-      h('p', { class: 'muted small center list-hint' }, `${n} card${n > 1 ? 's' : ''} · swipe ↑ to stack · ↓ to spread · tap to open`), stack));
+      h('p', { class: 'muted small center list-hint' }, `${n} card${n > 1 ? 's' : ''} · swipe ↑ to stack · ↓ to spread · tap to open · v13`), stack));
 
     // Swipe up: the first card reaches the top first, then each card below slides up and lands on top of
     // the pile, in order, so the last card ends up on top. Cards underneath peek out above it, a little narrower.
@@ -790,6 +791,14 @@
     $app.replaceChildren(h('div', { class: 'pad' }, h('p', { class: 'err' }, 'Card Vault needs HTTPS to use encryption. Open it from an https:// address.')));
     return;
   }
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+  if ('serviceWorker' in navigator) {
+    // When a new version takes over, reload so it is used straight away (right away if locked, else at the next lock).
+    const hadSW = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadSW) return;
+      if (!state.key) location.reload(); else state.reloadOnLock = true;
+    });
+    navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
+  }
   render();
 })();
