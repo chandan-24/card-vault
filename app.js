@@ -14,7 +14,7 @@
   const $toast = document.getElementById('toast');
 
   // key = AES-GCM data key (DEK); dekRaw = its bytes, kept only while unlocked so it can be re-wrapped
-  const state = { key: null, dekRaw: null, cards: [], view: 'list', current: null, pending: null };
+  const state = { key: null, dekRaw: null, cards: [], activeIdx: 0, view: 'list', current: null, pending: null };
   let idleTimer = null, hiddenAt = 0, clipTimer = null, toastTimer = null, failures = 0, installPrompt = null;
 
   // ---- Encoding helpers ----
@@ -274,26 +274,141 @@
         bioBtn ? h('p', { class: 'muted center' }, 'or') : null, form, restoreButton()));
   }
 
-  function cardTile(c, onclick) {
-    const d = digits(c.number);
-    const net = network(d);
-    return h(onclick ? 'button' : 'div', { class: `tile net-${net.toLowerCase()}`, onclick },
-      h('div', { class: 'tile-top' }, h('span', { class: 'tile-name' }, c.nickname || c.bank || net), h('span', { class: 'tile-net' }, net)),
-      h('div', { class: 'tile-num' }, maskNum(d)),
-      h('div', { class: 'tile-bottom' }, h('span', {}, c.name || ''),
-        h('span', {}, c.expiry || '', isExpired(c.expiry) ? h('em', { class: 'expired' }, ' expired') : null)));
+  const THEMES = [['auto', 'Auto'], ['onyx', 'Onyx'], ['midnight', 'Midnight'], ['ocean', 'Ocean'], ['emerald', 'Emerald'],
+    ['sunset', 'Sunset'], ['royal', 'Royal'], ['rose', 'Rose gold'], ['gold', 'Gold'], ['graphite', 'Graphite'], ['metal', 'Black metal']];
+  const NETWORKS = ['Visa', 'Mastercard', 'RuPay', 'Amex', 'Diners', 'Discover', 'Maestro'];
+  const cardNet = c => (c.net && c.net !== 'auto') ? c.net : network(digits(c.number));
+  const hexOk = s => /^#[0-9a-f]{6}$/i.test(s || '');
+  function lum(hex) {
+    const n = parseInt(hex.slice(1), 16);
+    const ch = [n >> 16 & 255, n >> 8 & 255, n & 255].map(v => { v /= 255; return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; });
+    return .2126 * ch[0] + .7152 * ch[1] + .0722 * ch[2];
+  }
+  // Colours are applied via CSSOM (el.style), which the page's CSP allows.
+  function applyLook(el, c) {
+    if (c.theme === 'custom' && c.colors && hexOk(c.colors.c1)) {
+      const { c1, c2, solid } = c.colors;
+      const second = solid || !hexOk(c2) ? c1 : c2;
+      el.style.background = solid ? c1 : `linear-gradient(135deg, ${c1} 0%, ${second} 100%)`;
+      if ((lum(c1) + lum(second)) / 2 > 0.4) el.classList.add('light');
+    } else {
+      el.classList.add((c.theme && c.theme !== 'auto' && c.theme !== 'custom') ? `theme-${c.theme}` : `net-${cardNet(c).toLowerCase()}`);
+    }
+  }
+
+  function cardTile(c, opts = {}) {
+    const d = digits(c.number), net = cardNet(c);
+    const front = h('div', { class: 'face front' },
+      h('div', { class: 'tile-top' },
+        h('span', { class: 'tile-name' }, c.nickname || c.bank || ''),
+        h('span', { class: `tile-net mark-${net.toLowerCase()}` }, net === 'Card' ? '' : net)),
+      h('div', { class: 'emv' }),
+      h('div', { class: 'tile-num' }, d ? maskNum(d) : '•••• •••• •••• ••••'),
+      h('div', { class: 'tile-bottom' },
+        h('span', { class: 'tile-holder' }, c.name || 'CARD HOLDER'),
+        h('span', { class: 'tile-exp' }, h('small', {}, 'VALID THRU'), c.expiry || 'MM/YY',
+          isExpired(c.expiry) ? h('em', { class: 'expired' }, 'EXPIRED') : null)));
+    const back = opts.flip ? h('div', { class: 'face back' },
+      h('div', { class: 'stripe' }),
+      h('div', { class: 'sig' }, h('div', { class: 'sig-strip' }),
+        h('div', { class: 'cvv-box' }, h('small', {}, net === 'Amex' ? 'CID' : 'CVV'), h('b', {}, c.cvv || '—'))),
+      h('div', { class: 'back-foot' }, h('span', {}, c.bank || c.nickname || ''), h('span', {}, 'Tap to flip'))) : null;
+    [front, back].forEach(f => f && applyLook(f, c));
+    const interactive = opts.flip || opts.onclick;
+    const tile = h('div', { class: 'tile' + (opts.flip ? ' flippable' : ''), role: interactive ? 'button' : null,
+      tabindex: interactive ? '0' : null, 'aria-label': interactive ? `${c.nickname || net} card` : null },
+      h('div', { class: 'tile-inner' }, front, back));
+    if (interactive) tile.addEventListener('click', e => {
+      if (opts.onclick) opts.onclick(e, tile); else tile.classList.toggle('flipped');
+    });
+    return tile;
+  }
+
+  function listBar() {
+    return bar('Wallet',
+      h('button', { class: 'ghost', onclick: () => lock() }, 'Lock'),
+      [h('button', { class: 'ghost', onclick: () => go('settings'), 'aria-label': 'Settings' }, '⚙'),
+       h('button', { class: 'ghost strong', onclick: () => go('edit', null) }, '+ Add')]);
   }
 
   function viewList() {
-    const list = state.cards.length
-      ? h('div', { class: 'stack' }, state.cards.map(c => cardTile(c, () => go('detail', c.id))))
-      : h('div', { class: 'empty' }, h('p', {}, 'No cards yet.'), h('p', { class: 'muted' }, 'Tap “+ Add” to save your first card.'));
-    return h('section', { class: 'screen' },
-      bar('Cards',
-        h('button', { class: 'ghost', onclick: () => lock() }, 'Lock'),
-        [h('button', { class: 'ghost', onclick: () => go('settings') }, '⚙'),
-         h('button', { class: 'ghost strong', onclick: () => go('edit', null) }, '+ Add')]),
-      h('div', { class: 'pad' }, list));
+    if (!state.cards.length) return h('section', { class: 'screen' }, listBar(),
+      h('div', { class: 'pad empty' }, h('p', {}, 'No cards yet.'), h('p', { class: 'muted' }, 'Tap “+ Add” to save your first card.')));
+    let active = Math.min(state.activeIdx || 0, state.cards.length - 1);
+    const slides = state.cards.map((c, i) => h('div', { class: 'slide' }, cardTile(c, { flip: true,
+      onclick: (e, tile) => { if (i !== active) center(i, true); else tile.classList.toggle('flipped'); } })));
+    const track = h('div', { class: 'carousel' }, slides);
+    const dots = h('div', { class: 'dots' }, state.cards.map(() => h('span')));
+    const panel = h('div', { class: 'quick' });
+    function center(i, smooth) {
+      const s = slides[i];
+      track.scrollTo({ left: s.offsetLeft - (track.clientWidth - s.offsetWidth) / 2, behavior: smooth ? 'smooth' : 'auto' });
+    }
+    function setActive(i) {
+      active = i; state.activeIdx = i;
+      slides.forEach((s, j) => {
+        s.classList.toggle('active', j === i); s.classList.toggle('before', j < i); s.classList.toggle('after', j > i);
+        if (j !== i) s.firstChild.classList.remove('flipped');
+      });
+      dots.childNodes.forEach((dEl, j) => dEl.classList.toggle('on', j === i));
+      const c = state.cards[i], d = digits(c.number);
+      panel.replaceChildren(
+        h('div', { class: 'quick-head' },
+          h('div', {}, h('b', {}, c.nickname || c.bank || cardNet(c)), h('div', { class: 'muted' }, `${cardNet(c)} •••• ${d.slice(-4)}`)),
+          h('button', { class: 'ghost strong', onclick: () => go('detail', c.id) }, 'Details ›')),
+        h('div', { class: 'quick-actions' },
+          h('button', { onclick: () => copy(d, 'Card number') }, 'Copy number'),
+          c.expiry ? h('button', { onclick: () => copy(c.expiry, 'Expiry') }, 'Expiry') : null,
+          c.cvv ? h('button', { onclick: () => copy(c.cvv, 'CVV') }, 'CVV') : null));
+    }
+    let raf = 0;
+    track.addEventListener('scroll', () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        const mid = track.scrollLeft + track.clientWidth / 2;
+        let best = 0, bd = Infinity;
+        slides.forEach((s, j) => { const dd = Math.abs(s.offsetLeft + s.offsetWidth / 2 - mid); if (dd < bd) { bd = dd; best = j; } });
+        if (best !== active) setActive(best);
+      });
+    }, { passive: true });
+    setActive(active);
+    requestAnimationFrame(() => center(active, false));
+    return h('section', { class: 'screen' }, listBar(),
+      h('div', { class: 'wallet' }, track, dots,
+        h('p', { class: 'muted center small' }, state.cards.length > 1 ? 'Swipe for more · tap card to flip' : 'Tap card to flip'),
+        h('div', { class: 'pad' }, panel)));
+  }
+
+  // Pick colours from a photo of the card. The photo is only read here and never stored.
+  async function coloursFromPhoto(file) {
+    const bmp = await createImageBitmap(file);
+    const W = 96, H = Math.max(1, Math.round(W * bmp.height / bmp.width));
+    const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+    const ctx = cv.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(bmp, 0, 0, W, H); bmp.close?.();
+    const px = ctx.getImageData(0, 0, W, H).data;
+    const dominant = (x0, y0, x1, y1, skipGlare = true) => {
+      const m = new Map(); let best = null;
+      for (let y = Math.floor(y0 * H); y < Math.ceil(y1 * H); y++)
+        for (let x = Math.floor(x0 * W); x < Math.ceil(x1 * W); x++) {
+          const i = (y * W + x) * 4, r = px[i], g = px[i + 1], b = px[i + 2];
+          const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+          if (skipGlare && mx > 240 && mx - mn < 14) continue; // glare / white print
+          const k = (r >> 4) << 8 | (g >> 4) << 4 | (b >> 4);
+          const e = m.get(k) || { n: 0, r: 0, g: 0, b: 0 };
+          e.n++; e.r += r; e.g += g; e.b += b; m.set(k, e);
+          if (!best || e.n > best.n) best = e;
+        }
+      if (!best) return skipGlare ? dominant(x0, y0, x1, y1, false) : [40, 44, 52];
+      return [best.r / best.n, best.g / best.n, best.b / best.n].map(Math.round);
+    };
+    // top-left and bottom-right of the middle of the photo (assumes the card fills most of the frame)
+    const a = dominant(.1, .12, .5, .55), b = dominant(.5, .45, .9, .88);
+    const hex = c => '#' + c.map(v => v.toString(16).padStart(2, '0')).join('');
+    const dist = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    return dist < 30
+      ? { c1: hex(a.map((v, i) => Math.round((v + b[i]) / 2))), c2: hex(b), solid: true }
+      : { c1: hex(a), c2: hex(b), solid: false };
   }
 
   function row(label, value, opts = {}) {
@@ -316,7 +431,8 @@
     return h('section', { class: 'screen' },
       bar(c.nickname || 'Card', backBtn('list'), h('button', { class: 'ghost strong', onclick: () => go('edit', c.id) }, 'Edit')),
       h('div', { class: 'pad stack' },
-        cardTile(c),
+        cardTile(c, { flip: true }),
+        h('p', { class: 'muted center small' }, 'Tap the card to see the back'),
         h('div', { class: 'rows' },
           row('Card number', fmtNum(d), { secret: true, masked: maskNum(d), mono: true, copyValue: d }),
           row('Name on card', c.name),
@@ -351,28 +467,79 @@
     const cvv = h('input', { ...off, autocomplete: 'cc-csc', name: 'cvc', type: 'password', inputmode: 'numeric', value: c.cvv || '', placeholder: 'Optional', maxlength: '4' });
     const pin = h('input', { ...off, autocomplete: 'off', type: 'password', inputmode: 'numeric', value: c.pin || '', placeholder: 'Optional', maxlength: '6' });
     const notes = h('textarea', { ...off, rows: '3', placeholder: 'Optional' }, c.notes || '');
+    let theme = c.theme || 'auto';
+    const c1 = h('input', { type: 'color', value: c.colors?.c1 || '#2b2f3a' });
+    const c2 = h('input', { type: 'color', value: c.colors?.c2 || '#0d0f14' });
+    const solidChk = h('input', { type: 'checkbox' }); solidChk.checked = !!c.colors?.solid;
+    const photoMsg = h('p', { class: 'muted small' }, 'Fill the frame with the card. The photo is only used to pick colours and is not saved.');
+    const photoIn = h('input', { type: 'file', accept: 'image/*', class: 'hidden', onchange: async () => {
+      const f = photoIn.files[0]; if (!f) return;
+      photoMsg.textContent = 'Reading colours…';
+      try {
+        const col = await coloursFromPhoto(f);
+        c1.value = col.c1; c2.value = col.c2; solidChk.checked = col.solid;
+        photoMsg.textContent = col.solid ? 'Matched a solid colour from your photo. Adjust below if needed.' : 'Matched a gradient from your photo. Adjust below if needed.';
+        pickTheme('custom');
+      } catch { photoMsg.textContent = 'Could not read that photo — try another.'; }
+      photoIn.value = '';
+    } });
+    const customBox = h('div', { class: 'custom-box stack' + (theme === 'custom' ? '' : ' hidden') },
+      h('button', { type: 'button', onclick: () => photoIn.click() }, '📷 Match colours from card photo'), photoIn, photoMsg,
+      h('div', { class: 'color-row' },
+        h('label', { class: 'cpick' }, c1, 'Colour 1'), h('label', { class: 'cpick' }, c2, 'Colour 2'),
+        h('label', { class: 'cpick' }, solidChk, 'Solid')));
+    const customColors = () => theme === 'custom' ? { c1: c1.value, c2: c2.value, solid: solidChk.checked } : null;
+    const pickTheme = k => {
+      theme = k;
+      swatches.querySelectorAll('.swatch').forEach(b => b.classList.toggle('on', b.dataset.k === k));
+      customBox.classList.toggle('hidden', k !== 'custom');
+      refresh();
+    };
+    const netSel = h('select', {}, h('option', { value: 'auto' }, 'Auto-detect from number'),
+      NETWORKS.map(n => h('option', { value: n }, n)), h('option', { value: 'Card' }, 'Other'));
+    netSel.value = c.net || 'auto';
+    const detected = h('span', { class: 'detected' });
+    const preview = h('div', { class: 'preview' });
+    const swatches = h('div', { class: 'swatches' }, [...THEMES, ['custom', 'Custom / from photo']].map(([k, label]) =>
+      h('button', { type: 'button', class: `swatch theme-${k}` + (k === theme ? ' on' : ''), 'data-k': k, 'aria-label': label, title: label,
+        onclick: () => pickTheme(k) }, k === 'auto' ? 'A' : k === 'custom' ? '🎨' : '')));
+    const refresh = () => {
+      const tmp = { nickname: nick.value, number: num.value, name: name.value, expiry: exp.value, theme, colors: customColors(), net: netSel.value };
+      preview.replaceChildren(cardTile(tmp));
+      const d = digits(num.value);
+      detected.textContent = d.length >= 2 ? `Detected: ${network(d)}` : '';
+      const amex = cardNet(tmp) === 'Amex';
+      cvv.maxLength = amex ? 4 : 3;
+      cvv.placeholder = amex ? '4 digits (front)' : '3 digits (back)';
+      if (cvv.value.length > cvv.maxLength) cvv.value = cvv.value.slice(0, cvv.maxLength);
+    };
     const scanHint = existing ? null : h('p', { class: 'hint' }, '📷 Tip: tap the card number field and choose “Scan card” above the keyboard to fill it with the camera.');
     const err = h('p', { class: 'err' });
 
-    const form = h('form', { class: 'stack', onsubmit: async e => {
+    const form = h('form', { class: 'stack', oninput: () => refresh(), onchange: () => refresh(), onsubmit: async e => {
       e.preventDefault(); err.textContent = '';
       const d = digits(num.value);
       if (d.length < 12 || d.length > 19) { err.textContent = 'Card number should be 12–19 digits.'; return; }
       if (exp.value && !/^(0[1-9]|1[0-2])\/\d{2}$/.test(exp.value)) { err.textContent = 'Expiry should be MM/YY.'; return; }
-      if (cvv.value && !/^\d{3,4}$/.test(cvv.value)) { err.textContent = 'CVV should be 3 or 4 digits.'; return; }
+      const isAmex = cardNet({ number: d, net: netSel.value }) === 'Amex';
+      if (cvv.value && !(isAmex ? /^\d{4}$/ : /^\d{3}$/).test(cvv.value)) {
+        err.textContent = isAmex ? 'Amex CVV is 4 digits (printed on the front).' : 'CVV should be 3 digits.'; return; }
       if (pin.value && !/^\d{4,6}$/.test(pin.value)) { err.textContent = 'PIN should be 4–6 digits.'; return; }
       if (!luhn(d) && !confirm('This card number fails the checksum — it may have a typo. Save anyway?')) return;
       const card = { id: existing?.id || uid(), nickname: nick.value.trim(), bank: bank.value.trim(), number: d,
-        name: name.value.trim(), expiry: exp.value, cvv: cvv.value, pin: pin.value, notes: notes.value.trim(), updated: new Date().toISOString() };
+        name: name.value.trim(), expiry: exp.value, cvv: cvv.value, pin: pin.value, theme, colors: customColors(), net: netSel.value, notes: notes.value.trim(), updated: new Date().toISOString() };
       if (existing) state.cards = state.cards.map(x => x.id === card.id ? card : x);
       else state.cards.push(card);
       await persist(); go('detail', card.id); toast('Saved (encrypted)');
     } },
-      scanHint, field('Nickname', nick), field('Card number', num), field('Name on card', name),
+      preview, scanHint, field('Nickname', nick), field('Card number', num), field('Name on card', name),
       h('div', { class: 'two' }, field('Expiry', exp), field('CVV', cvv)),
       field('ATM / card PIN', pin),
+      h('label', { class: 'field' }, h('span', {}, 'Network ', detected), netSel),
+      h('div', { class: 'field' }, h('span', {}, 'Card look'), swatches, customBox),
       field('Bank', bank), field('Notes', notes), err,
       h('button', { class: 'primary', type: 'submit' }, existing ? 'Save changes' : 'Save card'));
+    refresh();
     return h('section', { class: 'screen' },
       bar(existing ? 'Edit card' : 'Add card', backBtn(existing ? 'detail' : 'list'), null),
       h('div', { class: 'pad' }, form));
