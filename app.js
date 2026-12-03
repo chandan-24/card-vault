@@ -14,7 +14,7 @@
   const $toast = document.getElementById('toast');
 
   // key = AES-GCM data key (DEK); dekRaw = its bytes, kept only while unlocked so it can be re-wrapped
-  const state = { key: null, dekRaw: null, cards: [], openId: null, view: 'list', current: null, pending: null };
+  const state = { key: null, dekRaw: null, cards: [], editFrom: 'list', view: 'list', current: null, pending: null };
   let idleTimer = null, hiddenAt = 0, clipTimer = null, toastTimer = null, failures = 0, installPrompt = null;
 
   // ---- Encoding helpers ----
@@ -191,23 +191,32 @@
   }
 
   // ---- Navigation & locking ----
-  // Phone back button: deeper screens and an open card push a history entry; back pops one level.
-  const listApi = { openId: null, setOpen: null };
-  let pushedOpen = false;
+  // Phone back button: deeper screens and the focused card push a history entry; back pops one level.
+  let focus = null, pushedFocus = false, editDirty = false;
   function go(view, current) {
-    if (state.key && view !== 'list' && view !== state.view && state.view !== 'edit') history.pushState({ cv: view }, '');
+    if (state.key && view !== 'list' && view !== state.view) {
+      if (view === 'edit') state.editFrom = state.view;
+      killFocus();
+      if (pushedFocus) { pushedFocus = false; history.replaceState({ cv: view }, ''); }  // focus -> edit: reuse its entry
+      else history.pushState({ cv: view }, '');
+    }
+    if (view === 'edit') editDirty = false;
     state.view = view; if (current !== undefined) state.current = current; render();
   }
   function goBack(to) { if (history.state?.cv) history.back(); else go(to); }
+  const editReturn = () => (state.editFrom === 'detail' && state.cards.some(x => x.id === state.current)) ? 'detail' : 'list';
   window.addEventListener('popstate', () => {
     if (!state.key) return;
-    if (state.view === 'edit') { state.view = state.cards.some(x => x.id === state.current) ? 'detail' : 'list'; render(); return; }
-    if (state.view !== 'list') { state.view = 'list'; render(); return; }
-    if (listApi.openId) { pushedOpen = false; listApi.setOpen(null); }
+    if (focus) { pushedFocus = false; closeFocus(true); return; }
+    if (state.view === 'edit') {
+      if (editDirty && !confirm('Discard your changes?')) { history.pushState({ cv: 'edit' }, ''); return; }
+      editDirty = false; state.view = editReturn(); render(); return;
+    }
+    if (state.view !== 'list') { state.view = 'list'; render(); }
   });
   function lock(msg) {
     if (state.dekRaw) state.dekRaw.fill(0);
-    pushedOpen = false; listApi.openId = null; state.openId = null;
+    killFocus(); pushedFocus = false; editDirty = false;
     state.key = null; state.dekRaw = null; state.cards = []; state.current = null; state.view = 'list';
     clearTimeout(idleTimer); render(); if (msg) toast(msg);
   }
@@ -218,7 +227,7 @@
   document.addEventListener('pointerdown', bumpIdle, true);
   document.addEventListener('keydown', bumpIdle, true);
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { hiddenAt = Date.now(); if (state.key) render(); /* re-mask revealed values */ }
+    if (document.hidden) { hiddenAt = Date.now(); if (state.key && state.view !== 'edit') { killFocus(); render(); } /* re-mask revealed values */ }
     else if (state.key && Date.now() - hiddenAt > HIDDEN_LOCK_MS) lock('Locked while in background');
   });
 
@@ -372,74 +381,129 @@
   function viewList() {
     if (!state.cards.length) return h('section', { class: 'screen' }, listBar(),
       h('div', { class: 'pad empty' }, h('p', {}, 'No cards yet.'), h('p', { class: 'muted' }, 'Tap “+ Add” to save your first card.')));
-    let openId = state.cards.some(c => c.id === state.openId) ? state.openId : null;
-    const items = state.cards.map(c => {
-      const d = digits(c.number);
-      const tile = cardTile(c, { flip: true, onclick: (e, t) => {
-        if (Date.now() - lastSwipe < 400) return;            // ignore the click that ends a swipe
-        if (openId !== c.id) setOpen(c.id); else t.classList.toggle('flipped');
-      } });
-      const quick = h('div', { class: 'vquick' }, h('div', { class: 'vquick-in' },
-        h('div', { class: 'quick-actions' },
-          h('button', { onclick: () => copy(d, 'Card number') }, 'Copy number'),
-          c.expiry ? h('button', { onclick: () => copy(c.expiry, 'Expiry') }, 'Expiry') : null,
-          c.cvv ? h('button', { onclick: () => copy(c.cvv, 'CVV') }, 'CVV') : null,
-          h('button', { class: 'go', onclick: () => go('detail', c.id), 'aria-label': 'Details' }, '›'))));
-      const item = h('div', { class: 'vitem', 'data-id': c.id }, tile, quick);
-      addSwipe(item, tile);
-      return item;
-    });
-    // Swipe on the open card: down = put back in stack, sideways = flip.
+    const items = state.cards.map(c => h('div', { class: 'vitem', 'data-id': c.id },
+      cardTile(c, { onclick: (e, t) => openFocus(c, t) })));
+    const spacer = h('div', { class: 'vspacer' });
+    const stack = h('div', { class: 'vstack' }, items, spacer);
+    const n = state.cards.length;
+    const section = h('section', { class: 'screen' }, listBar(), h('div', { class: 'pad' },
+      h('p', { class: 'muted small center list-hint' }, `${n} card${n > 1 ? 's' : ''} · swipe ↓ to spread · ↑ to stack · tap to open`), stack));
+
+    // Each card sticks just below the strip of the card above it, so scrolling up piles them on top of each other.
+    let strip = 0, cardH = 0, raf = 0, atBottom = true, userScroll = false;
+    function layout() {
+      const w = stack.clientWidth; if (!w) return;
+      cardH = w / 1.586; strip = Math.round(w * 0.2);
+      const top = section.querySelector('.bar').offsetHeight + 10;
+      items.forEach((it, i) => { it.style.top = `${top + i * strip}px`; });
+      const pile = top + (n - 1) * strip + cardH;
+      spacer.style.height = `${Math.max(0, window.innerHeight - pile - 16)}px`;
+      markCovered();
+    }
+    function markCovered() {
+      const rects = items.map(it => it.getBoundingClientRect().top);
+      items.forEach((it, i) => it.classList.toggle('covered', i < n - 1 && rects[i + 1] - rects[i] < cardH * 0.7));
+    }
+    const maxScroll = () => document.documentElement.scrollHeight - window.innerHeight;
+    function detach() {
+      window.removeEventListener('scroll', onScroll); window.removeEventListener('scrollend', onEnd);
+      window.removeEventListener('resize', layout); window.removeEventListener('touchstart', onTouch);
+    }
+    function onScroll() {
+      if (!stack.isConnected) return detach();
+      cancelAnimationFrame(raf); raf = requestAnimationFrame(markCovered);
+    }
+    function onTouch() { userScroll = true; }
+    function onEnd() {     // small tick when the last card settles onto the pile
+      if (!stack.isConnected) return detach();
+      const now = window.scrollY >= maxScroll() - 2;
+      if (now && !atBottom && userScroll) navigator.vibrate?.(10);
+      atBottom = now; userScroll = false;
+    }
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('scrollend', onEnd);
+    window.addEventListener('resize', layout);
+    window.addEventListener('touchstart', onTouch, { passive: true });
+    requestAnimationFrame(() => { layout(); window.scrollTo(0, maxScroll()); atBottom = true; markCovered(); });  // open stacked
+    return section;
+  }
+
+  // ---- Focused card: lifted out of the stack. Tap = flip, swipe ← = edit, swipe ↓ / back = put it back ----
+  function openFocus(c, fromTile) {
+    if (focus) return;
+    const d = digits(c.number);
     let lastSwipe = 0;
-    function addSwipe(item, tile) {
-      let sx = 0, sy = 0, axis = null, active = false;
-      tile.addEventListener('pointerdown', e => {
-        if (!item.classList.contains('open')) return;
-        active = true; axis = null; sx = e.clientX; sy = e.clientY;
-        tile.setPointerCapture?.(e.pointerId);
-      });
-      tile.addEventListener('pointermove', e => {
-        if (!active) return;
-        const dx = e.clientX - sx, dy = e.clientY - sy;
-        if (!axis && Math.hypot(dx, dy) > 8) axis = Math.abs(dy) > Math.abs(dx) ? 'y' : 'x';
-        tile.classList.add('dragging');
-        if (axis === 'y') tile.style.transform = `translateY(${dy > 0 ? dy * 0.7 : dy * 0.15}px) scale(${1 - Math.min(Math.max(dy, 0), 200) / 2000})`;
-        else if (axis === 'x') tile.style.transform = `translateX(${dx * 0.25}px) rotate(${dx * 0.02}deg)`;
-      });
-      const end = e => {
-        if (!active) return;
-        active = false; tile.classList.remove('dragging'); tile.style.transform = '';
-        const dx = e.clientX - sx, dy = e.clientY - sy;
-        if (axis) lastSwipe = Date.now();
-        if (axis === 'y' && dy > 60) collapse();
-        else if (axis === 'x' && Math.abs(dx) > 50) tile.classList.toggle('flipped');
-      };
-      tile.addEventListener('pointerup', end);
-      tile.addEventListener('pointercancel', end);
-    }
-    function collapse() { if (pushedOpen) history.back(); else setOpen(null); }
-    function setOpen(id) {
-      if (id && !pushedOpen) { history.pushState({ cv: 'open' }, ''); pushedOpen = true; }
-      if (!id) pushedOpen = false;
-      openId = id; state.openId = id; listApi.openId = id;
-      items[0]?.parentNode?.classList.toggle('has-open', !!id);
-      items.forEach(it => {
-        const on = it.dataset.id === id;
-        it.classList.toggle('open', on);
-        if (!on) it.firstChild.classList.remove('flipped');
-      });
-      const it = items.find(x => x.dataset.id === id);
-      if (it) setTimeout(() => it.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 380);
-    }
-    listApi.setOpen = setOpen;
-    const stack = h('div', { class: 'vstack' + (state.cards.length === 1 ? ' single' : '') }, items);
-    if (openId) { openId = null; setOpen(state.openId); } else listApi.openId = null;
-    const collapseBtn = h('button', { class: 'link', onclick: collapse }, 'Collapse');
-    return h('section', { class: 'screen' }, listBar(),
-      h('div', { class: 'pad' },
-        h('div', { class: 'list-head' },
-          h('span', { class: 'muted small' }, `${state.cards.length} card${state.cards.length > 1 ? 's' : ''} · tap to open · swipe ↓ to close · ↔ to flip`), collapseBtn),
-        stack));
+    const tile = cardTile(c, { flip: true, onclick: (e, t) => { if (Date.now() - lastSwipe > 400) t.classList.toggle('flipped'); } });
+    const reveal = h('div', { class: 'edit-reveal' }, h('span', { class: 'pen' }, '✎'), h('span', {}, 'Edit'));
+    const sheet = h('div', { class: 'focus-sheet' },
+      h('div', { class: 'focus-card' }, reveal, tile),
+      h('div', { class: 'quick-actions' },
+        h('button', { onclick: () => copy(d, 'Card number') }, 'Copy number'),
+        c.expiry ? h('button', { onclick: () => copy(c.expiry, 'Expiry') }, 'Expiry') : null,
+        c.cvv ? h('button', { onclick: () => copy(c.cvv, 'CVV') }, 'CVV') : null,
+        h('button', { class: 'go', onclick: () => go('detail', c.id), 'aria-label': 'Details' }, '›')),
+      h('p', { class: 'muted small center focus-hint' }, 'Tap to flip · swipe ← to edit · swipe ↓ to close'));
+    const ov = h('div', { class: 'focus' }, sheet);
+    ov.addEventListener('click', e => { if (e.target === ov || e.target === sheet) closeFocus(); });
+    document.body.append(ov);
+    focus = { ov, tile, fromTile };
+    history.pushState({ cv: 'focus' }, ''); pushedFocus = true;
+
+    // fly from its place in the stack
+    const r0 = fromTile.getBoundingClientRect(), r1 = tile.getBoundingClientRect();
+    fromTile.classList.add('lifted');
+    tile.animate([{ transform: `translate(${r0.left - r1.left}px, ${r0.top - r1.top}px) scale(${r0.width / r1.width})` }, { transform: 'none' }],
+      { duration: 420, easing: 'cubic-bezier(.2,.8,.2,1)' });
+    requestAnimationFrame(() => ov.classList.add('show'));
+
+    let sx = 0, sy = 0, axis = null, active = false;
+    tile.addEventListener('pointerdown', e => { active = true; axis = null; sx = e.clientX; sy = e.clientY; tile.setPointerCapture?.(e.pointerId); });
+    tile.addEventListener('pointermove', e => {
+      if (!active) return;
+      const dx = e.clientX - sx, dy = e.clientY - sy;
+      if (!axis && Math.hypot(dx, dy) > 8) axis = Math.abs(dy) > Math.abs(dx) ? 'y' : 'x';
+      if (!axis) return;
+      tile.classList.add('dragging');
+      if (axis === 'y') {
+        const t = dy > 0 ? dy : dy * 0.2;
+        tile.style.transform = `translateY(${t}px) scale(${1 - Math.min(Math.max(dy, 0), 300) / 1500})`;
+        ov.style.setProperty('--fade', String(Math.max(0.25, 1 - Math.max(dy, 0) / 350)));
+      } else {
+        const t = dx < 0 ? dx : dx * 0.12;                    // right swipe only rubber-bands
+        tile.style.transform = `translateX(${t}px)`;
+        reveal.style.opacity = String(Math.min(1, Math.max(0, -dx) / 100));
+        reveal.classList.toggle('armed', dx < -100);
+      }
+    });
+    const end = e => {
+      if (!active) return;
+      active = false; tile.classList.remove('dragging');
+      const dx = e.clientX - sx, dy = e.clientY - sy;
+      if (axis) lastSwipe = Date.now();
+      if (axis === 'y' && dy > 90) return closeFocus();
+      if (axis === 'x' && dx < -100) { navigator.vibrate?.(10); return go('edit', c.id); }
+      tile.style.transform = ''; reveal.style.opacity = '0'; reveal.classList.remove('armed'); ov.style.removeProperty('--fade');
+    };
+    tile.addEventListener('pointerup', end);
+    tile.addEventListener('pointercancel', end);
+  }
+  function closeFocus(fromPop) {
+    if (!focus) return;
+    if (!fromPop && pushedFocus) { history.back(); return; }   // popstate comes back here with fromPop = true
+    const { ov, tile, fromTile } = focus; focus = null;
+    ov.classList.remove('show'); ov.style.removeProperty('--fade');
+    if (!fromTile.isConnected) { ov.remove(); return; }
+    const cur = tile.style.transform || 'none';
+    tile.classList.remove('flipped'); tile.style.transform = ''; tile.classList.add('dragging');
+    const r0 = fromTile.getBoundingClientRect(), r1 = tile.getBoundingClientRect();
+    const a = tile.animate([{ transform: cur },
+      { transform: `translate(${r0.left - r1.left}px, ${r0.top - r1.top}px) scale(${r0.width / r1.width})` }],
+      { duration: 340, easing: 'cubic-bezier(.4,0,.2,1)', fill: 'forwards' });
+    a.onfinish = () => { fromTile.classList.remove('lifted'); ov.remove(); };
+  }
+  function killFocus() {
+    if (!focus) return;
+    focus.fromTile.classList.remove('lifted'); focus.ov.remove(); focus = null;
   }
 
   // Pick colours from a photo of the card. The photo is only read here and never stored.
@@ -556,7 +620,7 @@
       theme = k;
       swatches.querySelectorAll('.swatch').forEach(b => b.classList.toggle('on', b.dataset.k === k));
       customBox.classList.toggle('hidden', k !== 'custom');
-      refresh();
+      refresh(); markDirty();
     };
     const netSel = h('select', {}, h('option', { value: 'auto' }, 'Auto-detect from number'),
       NETWORKS.map(n => h('option', { value: n }, n)), h('option', { value: 'Card' }, 'Other'));
@@ -579,7 +643,9 @@
     const scanHint = existing ? null : h('p', { class: 'hint' }, '📷 Tip: tap the card number field and choose “Scan card” above the keyboard to fill it with the camera.');
     const err = h('p', { class: 'err' });
 
-    const form = h('form', { class: 'stack', oninput: () => refresh(), onchange: () => refresh(), onsubmit: async e => {
+    const saveBtn = h('button', { class: 'ghost strong save-btn', disabled: true, onclick: () => form.requestSubmit() }, 'Save');
+    const markDirty = () => { editDirty = true; saveBtn.disabled = false; };
+    const form = h('form', { class: 'stack', oninput: () => { refresh(); markDirty(); }, onchange: () => { refresh(); markDirty(); }, onsubmit: async e => {
       e.preventDefault(); err.textContent = '';
       const d = digits(num.value);
       if (d.length < 12 || d.length > 19) { err.textContent = 'Card number should be 12–19 digits.'; return; }
@@ -593,18 +659,23 @@
         name: name.value.trim(), expiry: exp.value, cvv: cvv.value, pin: pin.value, theme, colors: customColors(), net: netSel.value, notes: notes.value.trim(), updated: new Date().toISOString() };
       if (existing) state.cards = state.cards.map(x => x.id === card.id ? card : x);
       else state.cards.push(card);
-      await persist(); go('detail', card.id); toast('Saved (encrypted)');
+      await persist(); editDirty = false; toast('Saved (encrypted)');
+      if (history.state?.cv) history.back(); else { state.view = editReturn(); render(); }
     } },
       preview, scanHint, h('div', { class: 'two' }, field('Bank', bank), field('Card name', nick)), field('Card number', num), field('Name on card', name),
       h('div', { class: 'two' }, field('Expiry', exp), field('CVV', cvv)),
       field('ATM / card PIN', pin),
       h('label', { class: 'field' }, h('span', {}, 'Network ', detected), netSel),
       h('div', { class: 'field' }, h('span', {}, 'Card look'), swatches, customBox),
-      field('Notes', notes), err,
-      h('button', { class: 'primary', type: 'submit' }, existing ? 'Save changes' : 'Save card'));
+      field('Notes', notes), err);
     refresh();
     return h('section', { class: 'screen' },
-      bar(existing ? 'Edit card' : 'Add card', backBtn(existing ? 'detail' : 'list'), null),
+      bar(existing ? 'Edit card' : 'Add card',
+        h('button', { class: 'ghost', onclick: () => {
+          if (editDirty && !confirm('Discard your changes?')) return;
+          editDirty = false; goBack(editReturn());
+        } }, '‹ Back'),
+        saveBtn),
       h('div', { class: 'pad' }, form));
   }
 
