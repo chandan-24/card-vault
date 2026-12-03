@@ -322,6 +322,7 @@
           row('Name on card', c.name),
           row('Expiry', c.expiry, { mono: true }),
           row('CVV', c.cvv, { secret: true, masked: '•'.repeat(c.cvv?.length || 3), mono: true }),
+          row('PIN', c.pin, { secret: true, masked: '•'.repeat(c.pin?.length || 4), mono: true }),
           row('Bank', c.bank, { copy: false }),
           row('Notes', c.notes, { copy: false })),
         h('button', { class: 'danger', onclick: async () => {
@@ -336,13 +337,21 @@
     const off = { autocomplete: 'off', autocorrect: 'off', autocapitalize: 'off', spellcheck: 'false' };
     const nick = h('input', { ...off, value: c.nickname || '', placeholder: 'e.g. HDFC Millennia' });
     const bank = h('input', { ...off, value: c.bank || '', placeholder: 'Issuing bank' });
-    const num = h('input', { ...off, inputmode: 'numeric', value: c.number ? fmtNum(digits(c.number)) : '', placeholder: '1234 5678 9012 3456',
+    // cc-* autocomplete hints make Chrome (Android) / Safari (iOS) offer "Scan card" above the keyboard
+    const num = h('input', { ...off, autocomplete: 'cc-number', name: 'cardnumber', inputmode: 'numeric', value: c.number ? fmtNum(digits(c.number)) : '', placeholder: '1234 5678 9012 3456',
       oninput: () => { const d = digits(num.value).slice(0, 19); num.value = fmtNum(d); } });
-    const name = h('input', { ...off, autocapitalize: 'characters', value: c.name || '', placeholder: 'As printed on card' });
-    const exp = h('input', { ...off, inputmode: 'numeric', value: c.expiry || '', placeholder: 'MM/YY', maxlength: '5',
-      oninput: e => { let d = digits(exp.value).slice(0, 4); if (d.length > 2 || (d.length === 2 && e.inputType !== 'deleteContentBackward')) d = d.slice(0, 2) + '/' + d.slice(2); exp.value = d; } });
-    const cvv = h('input', { ...off, type: 'password', inputmode: 'numeric', value: c.cvv || '', placeholder: 'Optional', maxlength: '4' });
-    const notes = h('textarea', { ...off, rows: '3', placeholder: 'Optional (no PINs please)' }, c.notes || '');
+    const name = h('input', { ...off, autocomplete: 'cc-name', name: 'ccname', autocapitalize: 'characters', value: c.name || '', placeholder: 'As printed on card' });
+    const exp = h('input', { ...off, autocomplete: 'cc-exp', name: 'cc-exp', inputmode: 'numeric', value: c.expiry || '', placeholder: 'MM/YY',
+      oninput: e => {
+        // Autofill / card scan may give 8/2029, 08/29, 08 / 2029 or 082029
+        const v = exp.value.trim(), m = /^(\d{1,2})\s*\/\s*(\d{4}|\d{2})$/.exec(v);
+        if (m && +m[1] >= 1 && +m[1] <= 12) { exp.value = m[1].padStart(2, '0') + '/' + m[2].slice(-2); return; }
+        if (/^\d{6}$/.test(v)) { exp.value = v.slice(0, 2) + '/' + v.slice(4); return; }
+        let d = digits(v).slice(0, 4); if (d.length > 2 || (d.length === 2 && e.inputType !== 'deleteContentBackward')) d = d.slice(0, 2) + '/' + d.slice(2); exp.value = d; } });
+    const cvv = h('input', { ...off, autocomplete: 'cc-csc', name: 'cvc', type: 'password', inputmode: 'numeric', value: c.cvv || '', placeholder: 'Optional', maxlength: '4' });
+    const pin = h('input', { ...off, autocomplete: 'off', type: 'password', inputmode: 'numeric', value: c.pin || '', placeholder: 'Optional', maxlength: '6' });
+    const notes = h('textarea', { ...off, rows: '3', placeholder: 'Optional' }, c.notes || '');
+    const scanHint = existing ? null : h('p', { class: 'hint' }, '📷 Tip: tap the card number field and choose “Scan card” above the keyboard to fill it with the camera.');
     const err = h('p', { class: 'err' });
 
     const form = h('form', { class: 'stack', onsubmit: async e => {
@@ -351,15 +360,17 @@
       if (d.length < 12 || d.length > 19) { err.textContent = 'Card number should be 12–19 digits.'; return; }
       if (exp.value && !/^(0[1-9]|1[0-2])\/\d{2}$/.test(exp.value)) { err.textContent = 'Expiry should be MM/YY.'; return; }
       if (cvv.value && !/^\d{3,4}$/.test(cvv.value)) { err.textContent = 'CVV should be 3 or 4 digits.'; return; }
+      if (pin.value && !/^\d{4,6}$/.test(pin.value)) { err.textContent = 'PIN should be 4–6 digits.'; return; }
       if (!luhn(d) && !confirm('This card number fails the checksum — it may have a typo. Save anyway?')) return;
       const card = { id: existing?.id || uid(), nickname: nick.value.trim(), bank: bank.value.trim(), number: d,
-        name: name.value.trim(), expiry: exp.value, cvv: cvv.value, notes: notes.value.trim(), updated: new Date().toISOString() };
+        name: name.value.trim(), expiry: exp.value, cvv: cvv.value, pin: pin.value, notes: notes.value.trim(), updated: new Date().toISOString() };
       if (existing) state.cards = state.cards.map(x => x.id === card.id ? card : x);
       else state.cards.push(card);
       await persist(); go('detail', card.id); toast('Saved (encrypted)');
     } },
-      field('Nickname', nick), field('Card number', num), field('Name on card', name),
+      scanHint, field('Nickname', nick), field('Card number', num), field('Name on card', name),
       h('div', { class: 'two' }, field('Expiry', exp), field('CVV', cvv)),
+      field('ATM / card PIN', pin),
       field('Bank', bank), field('Notes', notes), err,
       h('button', { class: 'primary', type: 'submit' }, existing ? 'Save changes' : 'Save card'));
     return h('section', { class: 'screen' },

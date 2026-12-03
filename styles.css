@@ -75,3 +75,4 @@ textarea { resize: vertical; }
 #toast.show { opacity: 1; transform: translate(-50%, 0); }
 .center { text-align: center; }
 .row-val.mono { white-space: nowrap; }
+.hint { font-size: 14px; color: var(--text); background: rgba(91,140,255,.12); border: 1px solid rgba(91,140,255,.35); border-radius: 12px; padding: 10px 12px; }
